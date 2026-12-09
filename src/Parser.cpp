@@ -1,8 +1,8 @@
 #include "Parser.h"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdlib>
-#include <string>
 #include <utility>
 #include <vector>
 
@@ -10,36 +10,127 @@ namespace stobx {
 
 namespace {
 
+std::string clip(std::string_view s) {
+    return s.size() <= 64u ? std::string(s) : (std::string(s.substr(0, 64u)) + "...");
+}
+
 bool extractAssignableTargetName(const ASTNode* node, std::string& outName) noexcept {
     if (!node) {
         return false;
     }
-    if (const auto* v = dynamic_cast<const VariableASTNode*>(node)) {
-        outName = v->name;
-        return true;
-    }
-    if (const auto* f = dynamic_cast<const FieldAccessASTNode*>(node)) {
-        outName = f->field;
-        return true;
-    }
-    if (dynamic_cast<const IndexASTNode*>(node)) {
-        outName.clear();
-        return true;
-    }
-    if (const auto* s = dynamic_cast<const ScopeResolutionASTNode*>(node)) {
-        if (!s->path.empty()) {
-            outName = s->path.back();
-        }
-        return true;
-    }
-    if (const auto* un = dynamic_cast<const UnaryASTNode*>(node)) {
-        if (un->op == "*") {
+    switch (node->kind()) {
+        case NodeKind::Variable:
+            outName = static_cast<const VariableASTNode*>(node)->name;
+            return true;
+        case NodeKind::FieldAccess:
+            outName = static_cast<const FieldAccessASTNode*>(node)->field;
+            return true;
+        case NodeKind::Index:
             outName.clear();
             return true;
+        case NodeKind::ScopeResolution: {
+            const auto* s = static_cast<const ScopeResolutionASTNode*>(node);
+            if (!s->path.empty()) {
+                outName = s->path.back();
+            }
+            return true;
         }
+        case NodeKind::Unary: {
+            const auto* un = static_cast<const UnaryASTNode*>(node);
+            if (un->op == "*") {
+                outName.clear();
+                return true;
+            }
+            return false;
+        }
+        default:
+            return false;
     }
-    return false;
 }
+
+std::string extractCallNameFromCallee(
+    const ASTNode* callee,
+    const std::vector<TypeSpec>& fallbackGenerics,
+    std::vector<TypeSpec>& outGenerics
+) {
+    if (!callee) {
+        return {};
+    }
+    switch (callee->kind()) {
+        case NodeKind::Variable:
+            return static_cast<const VariableASTNode*>(callee)->name;
+        case NodeKind::ScopeResolution: {
+            const auto* scopeNode = static_cast<const ScopeResolutionASTNode*>(callee);
+            if (outGenerics.empty() && !scopeNode->genericArgs.empty()) {
+                outGenerics = scopeNode->genericArgs;
+            } else if (outGenerics.empty() && !fallbackGenerics.empty()) {
+                outGenerics = fallbackGenerics;
+            }
+            return scopeNode->path.empty() ? std::string() : scopeNode->path.back();
+        }
+        case NodeKind::FieldAccess:
+            return static_cast<const FieldAccessASTNode*>(callee)->field;
+        default:
+            return {};
+    }
+}
+
+bool isStatementBoundaryToken(TokenType t) noexcept {
+    switch (t) {
+        case TokenType::END_OF_FILE:
+        case TokenType::SEMICOLON:
+        case TokenType::RBRACE:
+        case TokenType::DO:
+        case TokenType::IF:
+        case TokenType::WHILE:
+        case TokenType::FOR:
+        case TokenType::LOOP:
+        case TokenType::LET:
+        case TokenType::MUT:
+        case TokenType::CONST:
+        case TokenType::STATIC:
+        case TokenType::TYPE:
+        case TokenType::STRUCT:
+        case TokenType::UNION:
+        case TokenType::ENUM:
+        case TokenType::IMPL:
+        case TokenType::EXTERN:
+        case TokenType::MODULE:
+        case TokenType::IMPORT:
+        case TokenType::MATCH:
+        case TokenType::RETURN:
+        case TokenType::BREAK:
+        case TokenType::CONTINUE:
+        case TokenType::PRI:
+            return true;
+        default:
+            return false;
+    }
+}
+
+class SpeculativeGuard {
+public:
+    explicit SpeculativeGuard(bool& flag) noexcept
+        : flag_(flag),
+          prev_(flag) {
+        flag_ = true;
+    }
+
+    ~SpeculativeGuard() noexcept { flag_ = prev_; }
+
+    SpeculativeGuard(const SpeculativeGuard&) = delete;
+    SpeculativeGuard& operator=(const SpeculativeGuard&) = delete;
+
+private:
+    bool& flag_;
+    bool prev_;
+};
+
+struct DepthGuard {
+    uint32_t& d;
+    explicit DepthGuard(uint32_t& x) noexcept : d(x) { ++d; }
+    ~DepthGuard() noexcept { --d; }
+};
 
 } // namespace
 
@@ -63,6 +154,7 @@ void AssignmentASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void ProgramASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void ModuleDeclASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void ImportDeclASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
+void TypeAliasASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void StructDeclASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void UnionDeclASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void EnumDeclASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
@@ -75,6 +167,7 @@ void MatchASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void IfASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void WhileASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void ForASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
+void LoopASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void BreakASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void ContinueASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void ParameterASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
@@ -119,6 +212,7 @@ void SpanValidatorVisitor::visit(VariableASTNode& node) { checkNode(node, "Varia
 void SpanValidatorVisitor::visit(ScopeResolutionASTNode& node) { checkNode(node, "ScopeResolutionASTNode"); }
 void SpanValidatorVisitor::visit(ModuleDeclASTNode& node) { checkNode(node, "ModuleDeclASTNode"); }
 void SpanValidatorVisitor::visit(ImportDeclASTNode& node) { checkNode(node, "ImportDeclASTNode"); }
+void SpanValidatorVisitor::visit(TypeAliasASTNode& node) { checkNode(node, "TypeAliasASTNode"); }
 void SpanValidatorVisitor::visit(StructDeclASTNode& node) { checkNode(node, "StructDeclASTNode"); }
 void SpanValidatorVisitor::visit(UnionDeclASTNode& node) { checkNode(node, "UnionDeclASTNode"); }
 void SpanValidatorVisitor::visit(EnumDeclASTNode& node) { checkNode(node, "EnumDeclASTNode"); }
@@ -334,6 +428,16 @@ void SpanValidatorVisitor::visit(ForASTNode& node) {
     }
 }
 
+void SpanValidatorVisitor::visit(LoopASTNode& node) {
+    checkNode(node, "LoopASTNode");
+    for (auto& stmt : node.statements) {
+        if (stmt) {
+            checkChild(node, stmt.get(), "Loop.statement");
+            stmt->accept(*this);
+        }
+    }
+}
+
 void SpanValidatorVisitor::visit(FunctionASTNode& node) {
     checkNode(node, "FunctionASTNode");
     for (auto& param : node.parameters) {
@@ -375,20 +479,43 @@ void SpanValidatorVisitor::visit(ReturnASTNode& node) {
         node.value->accept(*this);
     }
 }
-Parser::Parser(std::vector<Token> tokens, std::string_view source)
+Parser::Parser(std::vector<Token> tokens, std::string_view source, std::string filePath)
     : tokens(std::move(tokens)),
-      source(source) {}
+      source(source),
+      filePath(filePath.empty() ? std::string("<source>") : std::move(filePath)),
+      parserDiag(this->source, this->filePath) {}
+
+const std::vector<std::string>& Parser::getErrors() const noexcept {
+    return errors;
+}
+
+const std::vector<Diagnostic>& Parser::getDiagnostics() const noexcept {
+    return diagnostics;
+}
+
+const ParserDiag& Parser::getParserDiag() const noexcept {
+    return parserDiag;
+}
 
 Token Parser::peek(std::size_t lookahead) const noexcept {
-    if (cursor + lookahead >= tokens.size()) {
+    if (lookahead == 0u && pendingGreaterCount > 0u && cursor > 0u && cursor <= tokens.size()) {
+        Token t = tokens[cursor - 1u];
+        t.type = TokenType::GREATER;
+        t.length = 1u;
+        return t;
+    }
+
+    const std::size_t effectiveLookahead = (pendingGreaterCount > 0u && lookahead > 0u)
+        ? (lookahead - 1u)
+        : lookahead;
+
+    if (cursor + effectiveLookahead >= tokens.size()) {
         const uint32_t line = tokens.empty() ? 1u : tokens.back().line;
         const uint32_t column = tokens.empty() ? 1u : tokens.back().column;
-        const uint32_t offset = tokens.empty()
-            ? 0u
-            : (tokens.back().offset + tokens.back().length);
+        const uint32_t offset = tokens.empty() ? 0u : (tokens.back().offset + tokens.back().length);
         return Token{TokenType::END_OF_FILE, offset, 0u, line, column};
     }
-    return tokens[cursor + lookahead];
+    return tokens[cursor + effectiveLookahead];
 }
 
 Token Parser::previousToken() const noexcept {
@@ -400,6 +527,13 @@ Token Parser::previousToken() const noexcept {
 }
 
 Token Parser::advance() noexcept {
+    if (pendingGreaterCount > 0u && cursor > 0u && cursor <= tokens.size()) {
+        --pendingGreaterCount;
+        Token t = tokens[cursor - 1u];
+        t.type = TokenType::GREATER;
+        t.length = 1u;
+        return t;
+    }
     if (cursor >= tokens.size()) {
         return peek();
     }
@@ -414,16 +548,90 @@ bool Parser::match(TokenType type) noexcept {
     return false;
 }
 
-void Parser::addError(uint32_t line, const std::string& message) {
-    errors.push_back(
-        "Error: Line " +
-        std::to_string(line) +
-        ": " +
-        message
-    );
+std::size_t Parser::diagnosticSnapshotSize() const noexcept {
+    return parserDiag.items().size();
+}
+
+void Parser::rollbackDiagnostics(
+    std::size_t savedErrors,
+    std::size_t savedDiagnostics,
+    std::size_t savedParserDiag
+) {
+    errors.resize(savedErrors);
+    diagnostics.resize(savedDiagnostics);
+    if (parserDiag.items().size() > savedParserDiag) {
+        std::vector<ParserDiagnosticItem> trimmed(
+            parserDiag.items().begin(),
+            parserDiag.items().begin() + static_cast<std::ptrdiff_t>(savedParserDiag)
+        );
+        const std::size_t maxErr = parserDiag.maxErrors();
+        parserDiag.clear();
+        parserDiag.setMaxErrors(maxErr);
+        for (auto& item : trimmed) {
+            parserDiag.reportError(
+                Token{
+                    TokenType::INVALID_CHAR,
+                    static_cast<uint32_t>(item.byteOffset),
+                    item.spanLength,
+                    item.line,
+                    item.column
+                },
+                {},
+                std::move(item.message),
+                std::move(item.note),
+                std::move(item.help),
+                std::move(item.code)
+            );
+        }
+    }
+}
+
+void Parser::addError(uint32_t line, const std::string& message, const Token* nearToken, int diagId) {
+    addErrorWithSecondary(line, message, nearToken, 0u, 0u, std::string(), diagId);
+}
+
+void Parser::addErrorWithSecondary(
+    uint32_t line,
+    const std::string& message,
+    const Token* nearToken,
+    uint32_t secondaryLine,
+    uint32_t secondaryColumn,
+    const std::string& secondaryMessage,
+    int diagId
+) {
+    if (speculativeParse || errors.size() >= kMaxErrors) {
+        return;
+    }
+
+    Token anchor = nearToken ? *nearToken : peek();
+    if (anchor.line == 0u) {
+        anchor.line = line == 0u ? 1u : line;
+    }
+    if (anchor.column == 0u) {
+        anchor.column = 1u;
+    }
+    if (diagId > 0) {
+        addDiagnostic(diagId, anchor.line, anchor.column, anchor.offset);
+    }
+    if (secondaryLine > 0u && !secondaryMessage.empty()) {
+        parserDiag.reportErrorWithSecondary(
+            anchor,
+            lexeme(anchor),
+            message,
+            secondaryLine,
+            secondaryColumn,
+            secondaryMessage
+        );
+    } else {
+        parserDiag.reportFromLegacyError(anchor.line, message, &anchor, lexeme(anchor));
+    }
+    errors.push_back(message);
 }
 
 void Parser::addDiagnostic(int id, uint32_t line, uint32_t column, uint32_t offset) {
+    if (speculativeParse || diagnostics.size() >= kMaxErrors) {
+        return;
+    }
     diagnostics.push_back(
         diagnosticEngine.analyze(
             id,
@@ -434,13 +642,41 @@ void Parser::addDiagnostic(int id, uint32_t line, uint32_t column, uint32_t offs
     );
 }
 
+void Parser::reportMissingBrace(const Token& anchorTok, const Token& prevTok, const char* message, Span& outSpan) {
+    parserDiag.reportMissingToken(anchorTok, &prevTok, lexeme(anchorTok), lexeme(prevTok), message);
+    if (!speculativeParse && errors.size() < kMaxErrors) {
+        errors.push_back(message);
+    }
+    outSpan = tokenSpan(anchorTok);
+}
+
 Token Parser::consume(TokenType type, const std::string& errorMessage) {
     const Token current = peek();
     if (current.type == type) {
         return advance();
     }
 
-    addError(current.line, errorMessage);
+    int diagId = 0;
+    if (type == TokenType::RPAREN) {
+        diagId = 1;
+    } else if (type == TokenType::LPAREN) {
+        diagId = 4;
+    }
+    if (!speculativeParse && diagId > 0) {
+        addDiagnostic(diagId, current.line, current.column, current.offset);
+    }
+    const Token prev = previousToken();
+    const bool hasValidPrev = (cursor > 0u && !tokens.empty() && prev.line == current.line);
+    if (!speculativeParse && errors.size() < kMaxErrors) {
+        parserDiag.reportMissingToken(
+            current,
+            hasValidPrev ? &prev : nullptr,
+            lexeme(current),
+            hasValidPrev ? lexeme(prev) : std::string_view{},
+            errorMessage
+        );
+        errors.push_back(errorMessage);
+    }
     return Token{type, current.offset, 0u, current.line, current.column};
 }
 
@@ -448,32 +684,67 @@ void Parser::consumeExpectedSemicolon(const char* contextMessage, const Span* an
     if (match(TokenType::SEMICOLON)) {
         return;
     }
+
     const Token current = peek();
     const uint32_t errLine = (anchorSpan && current.line > anchorSpan->end.line)
         ? anchorSpan->end.line
         : current.line;
-    addError(errLine, contextMessage);
+
+    bool hasSemicolonOnTargetLine = false;
+    std::size_t i = cursor < tokens.size() ? cursor : tokens.size();
+    while (i > 0u && tokens[i - 1u].line >= errLine) {
+        --i;
+    }
+    for (; i < tokens.size() && tokens[i].line <= errLine; ++i) {
+        if (tokens[i].type == TokenType::SEMICOLON) {
+            hasSemicolonOnTargetLine = true;
+            break;
+        }
+    }
+
+    Token anchor = current;
+    anchor.line = errLine;
+    const Token prev = previousToken();
+    const bool hasValidPrev = (cursor > 0u && !tokens.empty() && prev.line == anchor.line);
+    const std::string ctx = contextMessage ? contextMessage : "statement";
+
+    if (!speculativeParse) {
+        if (hasSemicolonOnTargetLine || current.type == TokenType::INVALID_CHAR) {
+            addError(errLine, "unexpected token in " + ctx, &current);
+        } else if (errors.size() < kMaxErrors) {
+            parserDiag.reportMissingToken(
+                anchor,
+                hasValidPrev ? &prev : nullptr,
+                lexeme(anchor),
+                hasValidPrev ? lexeme(prev) : std::string_view{},
+                "expected ';' " + ctx
+            );
+            errors.push_back("expected ';' " + ctx);
+        }
+    }
+
+    if (current.type != TokenType::END_OF_FILE &&
+        current.type != TokenType::SEMICOLON &&
+        current.type != TokenType::RBRACE &&
+        !isStatementBoundaryToken(current.type) &&
+        current.line == errLine) {
+        recoverToStatementEnd();
+    } else {
+        match(TokenType::SEMICOLON);
+    }
 }
 
 bool Parser::consumeGenericClose() {
     if (match(TokenType::GREATER)) {
         return true;
     }
-    if (cursor < tokens.size() && tokens[cursor].type == TokenType::SHIFT_RIGHT) {
-        Token& cur = tokens[cursor];
-        cur.type = TokenType::GREATER;
-        cur.length = 1u;
-
-        Token second = cur;
-        second.offset += 1u;
-        if (second.column > 0) {
-            second.column += 1u;
-        }
-        tokens.insert(tokens.begin() + static_cast<std::ptrdiff_t>(cursor) + 1, second);
+    if (peek().type == TokenType::SHIFT_RIGHT) {
         advance();
+        pendingGreaterCount = 1u;
         return true;
     }
-    addError(peek().line, "Expected '>' after generic type arguments");
+    const Token cur = peek();
+    addError(cur.line, "Expected '>' after generic type arguments", &cur);
     return false;
 }
 
@@ -481,24 +752,27 @@ bool Parser::canStartGenericArgs() const noexcept {
     if (peek().type != TokenType::LESS) {
         return false;
     }
-    int depth = 0;
+    int angle = 0;
     std::size_t i = 0;
     while (true) {
+        if (i > 64) {
+            return false;
+        }
         const Token tok = peek(i++);
         if (tok.type == TokenType::END_OF_FILE || !isTypeArgAllowedToken(tok.type)) {
             return false;
         }
         if (tok.type == TokenType::LESS) {
-            ++depth;
+            ++angle;
         } else if (tok.type == TokenType::GREATER) {
-            --depth;
-            if (depth == 0) {
+            --angle;
+            if (angle == 0) {
                 const TokenType after = peek(i).type;
                 return after == TokenType::LPAREN || after == TokenType::SCOPE_RESOLUTION;
             }
         } else if (tok.type == TokenType::SHIFT_RIGHT) {
-            depth -= 2;
-            if (depth <= 0) {
+            angle -= 2;
+            if (angle <= 0) {
                 const TokenType after = peek(i).type;
                 return after == TokenType::LPAREN || after == TokenType::SCOPE_RESOLUTION;
             }
@@ -506,40 +780,98 @@ bool Parser::canStartGenericArgs() const noexcept {
     }
 }
 
-void Parser::consumeClosingParenthesis(const char* contextMessage) {
+void Parser::consumeClosingParenthesis(const char* contextMessage, int diagId) {
     const Token current = peek();
     if (current.type == TokenType::RPAREN) {
         advance();
-    } else {
-        addDiagnostic(1, current.line, current.column, current.offset);
-        if (contextMessage) {
-            addError(current.line, contextMessage);
+        return;
+    }
+
+    const std::string msg = contextMessage
+        ? (std::string("expected ')' ") + contextMessage)
+        : std::string("expected ')'");
+
+    if (!speculativeParse) {
+        if (diagId > 0) {
+            addDiagnostic(diagId, current.line, current.column, current.offset);
+        }
+        if (errors.size() < kMaxErrors) {
+            const Token prev = previousToken();
+            const bool hasValidPrev = (cursor > 0u && !tokens.empty() && prev.line == current.line);
+            parserDiag.reportMissingToken(
+                current,
+                hasValidPrev ? &prev : nullptr,
+                lexeme(current),
+                hasValidPrev ? lexeme(prev) : std::string_view{},
+                msg
+            );
+            errors.push_back(msg);
+        }
+    }
+
+    while (peek().type != TokenType::RPAREN &&
+           peek().type != TokenType::SEMICOLON &&
+           peek().type != TokenType::LBRACE &&
+           peek().type != TokenType::RBRACE &&
+           peek().line == current.line &&
+           !isStatementBoundaryToken(peek().type)) {
+        advance();
+    }
+    match(TokenType::RPAREN);
+}
+
+void Parser::consumeOpeningParenthesis(int diagId) {
+    const Token current = peek();
+    if (current.type == TokenType::LPAREN) {
+        advance();
+        return;
+    }
+
+    if (!speculativeParse) {
+        if (diagId > 0) {
+            addDiagnostic(diagId, current.line, current.column, current.offset);
+        }
+        if (errors.size() < kMaxErrors) {
+            const Token prev = previousToken();
+            const bool hasValidPrev = (cursor > 0u && !tokens.empty() && prev.line == current.line);
+            parserDiag.reportMissingToken(
+                current,
+                hasValidPrev ? &prev : nullptr,
+                lexeme(current),
+                hasValidPrev ? lexeme(prev) : std::string_view{},
+                "Expected '('"
+            );
+            errors.push_back("Expected '('");
         }
     }
 }
 
-void Parser::consumeOpeningParenthesis() {
-    const Token current = peek();
-    if (current.type == TokenType::LPAREN) {
-        advance();
-    } else {
-        addDiagnostic(4, current.line, current.column, current.offset);
-    }
-}
-
 void Parser::synchronize() noexcept {
-    while (true) {
+    if (peek().type == TokenType::SEMICOLON) {
+        advance();
+        return;
+    }
+
+    const uint32_t startLine = peek().line;
+    while (peek().type != TokenType::END_OF_FILE) {
         const TokenType t = peek().type;
-        if (t == TokenType::END_OF_FILE ||
-            t == TokenType::PRI ||
+        if (t == TokenType::RBRACE) {
+            break;
+        }
+        if (t == TokenType::SEMICOLON) {
+            advance();
+            break;
+        }
+        if (t == TokenType::DO ||
             t == TokenType::IF ||
             t == TokenType::WHILE ||
             t == TokenType::FOR ||
-            t == TokenType::DO ||
+            t == TokenType::LOOP ||
             t == TokenType::LET ||
             t == TokenType::MUT ||
             t == TokenType::CONST ||
             t == TokenType::STATIC ||
+            t == TokenType::TYPE ||
             t == TokenType::STRUCT ||
             t == TokenType::UNION ||
             t == TokenType::ENUM ||
@@ -551,8 +883,10 @@ void Parser::synchronize() noexcept {
             t == TokenType::RETURN ||
             t == TokenType::BREAK ||
             t == TokenType::CONTINUE ||
-            t == TokenType::IDENTIFIER ||
-            t == TokenType::RBRACE) {
+            t == TokenType::PRI) {
+            break;
+        }
+        if (peek().line > startLine && t == TokenType::IDENTIFIER) {
             break;
         }
         advance();
@@ -564,10 +898,16 @@ void Parser::skipUntil(TokenType stop) noexcept {
 }
 
 void Parser::skipUntil(TokenType stopA, TokenType stopB) noexcept {
+    const uint32_t startLine = peek().line;
     while (peek().type != stopA &&
            peek().type != stopB &&
            peek().type != TokenType::LBRACE &&
            peek().type != TokenType::END_OF_FILE) {
+        const Token nextTok = peek();
+        if (nextTok.line > startLine &&
+            (isStatementBoundaryToken(nextTok.type) || nextTok.type == TokenType::IDENTIFIER)) {
+            break;
+        }
         advance();
     }
 }
@@ -594,7 +934,6 @@ std::vector<std::string> Parser::parseGenericParams() {
             break;
         }
     }
-
     consumeGenericClose();
     return params;
 }
@@ -634,6 +973,12 @@ std::vector<std::string> Parser::parseScopedPath() {
 }
 
 TypeSpec Parser::parseTypeSpec() {
+    DepthGuard guard(depth);
+    if (depth > kMaxDepth) {
+        addError(peek().line, "nesting too deep");
+        return TypeSpec{};
+    }
+
     TypeSpec spec;
 
     if (match(TokenType::MUT)) {
@@ -652,10 +997,18 @@ TypeSpec Parser::parseTypeSpec() {
                 sizeTok.type == TokenType::HEX_LITERAL ||
                 sizeTok.type == TokenType::BINARY_LITERAL) {
                 advance();
-                spec.hasArraySize = true;
-                spec.arraySize = std::strtoull(std::string(lexeme(sizeTok)).c_str(), nullptr, 0);
+                errno = 0;
+                const std::string sizeStr(lexeme(sizeTok));
+                char* endPtr = nullptr;
+                const unsigned long long parsedSize = std::strtoull(sizeStr.c_str(), &endPtr, 0);
+                if (errno == ERANGE || endPtr == sizeStr.c_str() || *endPtr != '\0') {
+                    addError(sizeTok.line, "Invalid or out-of-range array length", &sizeTok);
+                } else {
+                    spec.hasArraySize = true;
+                    spec.arraySize = static_cast<uint64_t>(parsedSize);
+                }
             } else {
-                addError(sizeTok.line, "Expected array length after ';'");
+                addError(sizeTok.line, "Expected array length after ';'", &sizeTok);
             }
         }
         consume(TokenType::RBRACKET, "Expected ']' after array type");
@@ -664,9 +1017,9 @@ TypeSpec Parser::parseTypeSpec() {
         return spec;
     }
 
-    if (match(TokenType::FN)) {
+    if (match(TokenType::DO)) {
         spec.isFunctionType = true;
-        spec.name = "fn";
+        spec.name = "do";
         consumeOpeningParenthesis();
         if (peek().type != TokenType::RPAREN) {
             while (true) {
@@ -676,7 +1029,7 @@ TypeSpec Parser::parseTypeSpec() {
                 }
             }
         }
-        consumeClosingParenthesis("Expected ')' after function type parameters");
+        consumeClosingParenthesis("after function type parameters");
         if (match(TokenType::ARROW)) {
             spec.fnReturn = std::make_unique<TypeSpec>(parseTypeSpec());
         }
@@ -691,7 +1044,7 @@ TypeSpec Parser::parseTypeSpec() {
             spec.genericArgs = parseGenericArgs();
         }
     } else {
-        addError(tok.line, "Expected a valid type");
+        addError(tok.line, "Expected a valid type", &tok);
         if (tok.type != TokenType::END_OF_FILE &&
             tok.type != TokenType::SEMICOLON &&
             tok.type != TokenType::RPAREN &&
@@ -711,6 +1064,9 @@ std::vector<std::unique_ptr<ASTNode>> Parser::parseBlock(const char* missingClos
 
     while (peek().type != TokenType::RBRACE &&
            peek().type != TokenType::END_OF_FILE) {
+        if (errors.size() >= kMaxErrors) {
+            break;
+        }
         const std::size_t previousCursor = cursor;
         auto statement = parseStatement();
 
@@ -726,7 +1082,27 @@ std::vector<std::unique_ptr<ASTNode>> Parser::parseBlock(const char* missingClos
         }
     }
 
-    const Token closeBrace = consume(TokenType::RBRACE, missingCloseMsg);
+    const Token currentTok = peek();
+    Token closeBrace;
+    if (currentTok.type == TokenType::RBRACE) {
+        closeBrace = advance();
+    } else {
+        const char* msg = missingCloseMsg ? missingCloseMsg : "expected '}' to close block";
+        if (openBrace.type == TokenType::LBRACE && openBrace.line > 0u) {
+            addErrorWithSecondary(
+                currentTok.line,
+                msg,
+                &currentTok,
+                openBrace.line,
+                openBrace.column,
+                "opening '{' is here"
+            );
+        } else {
+            addError(currentTok.line, msg, &currentTok);
+        }
+        closeBrace = Token{TokenType::RBRACE, currentTok.offset, 0u, currentTok.line, currentTok.column};
+    }
+
     if (outSpan) {
         const Span startSpan = tokenSpan(openBrace);
         const Span endSpan = closeBrace.length > 0 ? tokenSpan(closeBrace) : tokenSpan(previousToken());
@@ -761,7 +1137,7 @@ std::unique_ptr<FunctionCallASTNode> Parser::parseFunctionCall(
         }
     }
 
-    consumeClosingParenthesis("Expected ')' to close function call arguments");
+    consumeClosingParenthesis("to close function call arguments");
     const Token afterCall = previousToken();
     auto callNode = std::make_unique<FunctionCallASTNode>(
         std::move(name),
@@ -787,11 +1163,11 @@ std::unique_ptr<PatternASTNode> Parser::parsePattern() {
         current.type == TokenType::HEX_LITERAL ||
         current.type == TokenType::BINARY_LITERAL) {
         const Token tok = advance();
+        const Span sp = tokenSpan(tok);
         auto lit = std::make_unique<NumberASTNode>(std::string(lexeme(tok)), tok.type);
-        lit->span = tokenSpan(tok);
-        const Span litSpan = lit->span;
+        lit->span = sp;
         auto pat = std::make_unique<LiteralPatternASTNode>(std::move(lit));
-        pat->span = litSpan;
+        pat->span = sp;
         return pat;
     }
 
@@ -803,61 +1179,66 @@ std::unique_ptr<PatternASTNode> Parser::parsePattern() {
             numTok.type == TokenType::HEX_LITERAL ||
             numTok.type == TokenType::BINARY_LITERAL) {
             advance();
+            const Span fullSpan = Span::merge(tokenSpan(minusTok), tokenSpan(numTok));
             auto numNode = std::make_unique<NumberASTNode>(std::string(lexeme(numTok)), numTok.type);
             numNode->span = tokenSpan(numTok);
             auto unNode = std::make_unique<UnaryASTNode>("-", std::move(numNode));
-            unNode->span = Span::merge(tokenSpan(minusTok), tokenSpan(numTok));
-            const Span fullSpan = unNode->span;
+            unNode->span = fullSpan;
             auto pat = std::make_unique<LiteralPatternASTNode>(std::move(unNode));
             pat->span = fullSpan;
             return pat;
         }
-        addError(minusTok.line, "Expected numeric literal after '-' in pattern");
+        addError(minusTok.line, "Expected numeric literal after '-' in pattern", &numTok);
         return nullptr;
     }
 
     if (match(TokenType::STRING_LITERAL)) {
         const Token tok = previousToken();
+        const Span sp = tokenSpan(tok);
         auto lit = std::make_unique<StringASTNode>(std::string(lexeme(tok)));
-        lit->span = tokenSpan(tok);
+        lit->span = sp;
         auto pat = std::make_unique<LiteralPatternASTNode>(std::move(lit));
-        pat->span = lit->span;
+        pat->span = sp;
         return pat;
     }
 
     if (match(TokenType::CHAR_LITERAL)) {
         const Token tok = previousToken();
+        const Span sp = tokenSpan(tok);
         auto lit = std::make_unique<CharLiteralASTNode>(std::string(lexeme(tok)));
-        lit->span = tokenSpan(tok);
+        lit->span = sp;
         auto pat = std::make_unique<LiteralPatternASTNode>(std::move(lit));
-        pat->span = lit->span;
+        pat->span = sp;
         return pat;
     }
 
     if (match(TokenType::TRUE)) {
         const Token tok = previousToken();
+        const Span sp = tokenSpan(tok);
         auto lit = std::make_unique<BoolLiteralASTNode>(true);
-        lit->span = tokenSpan(tok);
+        lit->span = sp;
         auto pat = std::make_unique<LiteralPatternASTNode>(std::move(lit));
-        pat->span = lit->span;
+        pat->span = sp;
         return pat;
     }
 
     if (match(TokenType::FALSE)) {
         const Token tok = previousToken();
+        const Span sp = tokenSpan(tok);
         auto lit = std::make_unique<BoolLiteralASTNode>(false);
-        lit->span = tokenSpan(tok);
+        lit->span = sp;
         auto pat = std::make_unique<LiteralPatternASTNode>(std::move(lit));
-        pat->span = lit->span;
+        pat->span = sp;
         return pat;
     }
 
     if (match(TokenType::NULL_LITERAL)) {
         const Token tok = previousToken();
+        const Span sp = tokenSpan(tok);
         auto lit = std::make_unique<NullLiteralASTNode>();
-        lit->span = tokenSpan(tok);
+        lit->span = sp;
         auto pat = std::make_unique<LiteralPatternASTNode>(std::move(lit));
-        pat->span = lit->span;
+        pat->span = sp;
         return pat;
     }
 
@@ -866,10 +1247,15 @@ std::unique_ptr<PatternASTNode> Parser::parsePattern() {
         const Token identTok = previousToken();
         std::string name(lexeme(identTok));
 
-        if (!isMutBinding && peek().type == TokenType::SCOPE_RESOLUTION) {
+        if (peek().type == TokenType::SCOPE_RESOLUTION) {
+            if (isMutBinding) {
+                const Token scopeTok = peek();
+                addError(scopeTok.line, "'mut' is not allowed before a path pattern ('::')", &scopeTok);
+                return nullptr;
+            }
             std::vector<std::string> path;
             path.push_back(std::move(name));
-            Token lastTok = identTok;
+            Token lastTok = previousToken();
             while (match(TokenType::SCOPE_RESOLUTION)) {
                 const Token seg = consume(TokenType::IDENTIFIER, "Expected identifier after '::' in pattern");
                 if (seg.length > 0) {
@@ -882,13 +1268,13 @@ std::unique_ptr<PatternASTNode> Parser::parsePattern() {
             return pat;
         }
 
-        const Token startTok = isMutBinding ? tokens[cursor - 2] : identTok;
+        const Token startTok = (isMutBinding && cursor >= 2u) ? tokens[cursor - 2u] : identTok;
         auto pat = std::make_unique<IdentifierPatternASTNode>(std::move(name), isMutBinding);
         pat->span = Span::merge(tokenSpan(startTok), tokenSpan(identTok));
         return pat;
     }
 
-    addError(peek().line, "Expected pattern in match arm");
+    addError(peek().line, "Expected pattern in match arm", &current);
     return nullptr;
 }
 
@@ -896,7 +1282,7 @@ std::unique_ptr<ASTNode> Parser::parsePrimary() {
     if (match(TokenType::LPAREN)) {
         const Token lparen = previousToken();
         auto node = parseExpression();
-        consumeClosingParenthesis("Expected ')' to close parenthesized expression");
+        consumeClosingParenthesis("to close parenthesized expression");
         const Token rparen = previousToken();
         if (node) {
             node->span = Span::merge(tokenSpan(lparen), tokenSpan(rparen));
@@ -958,14 +1344,14 @@ std::unique_ptr<ASTNode> Parser::parsePrimary() {
         if (isPrimitiveTypeToken(afterLParen.type) ||
             afterLParen.type == TokenType::MULTIPLY ||
             afterLParen.type == TokenType::LBRACKET ||
-            afterLParen.type == TokenType::FN) {
+            afterLParen.type == TokenType::DO) {
             TypeSpec t = parseTypeSpec();
             node = std::make_unique<SizeOfASTNode>(std::move(t));
         } else {
             auto expr = parseExpression();
             node = std::make_unique<SizeOfASTNode>(std::move(expr));
         }
-        consumeClosingParenthesis("Expected ')' after sizeof argument");
+        consumeClosingParenthesis("after sizeof argument");
         node->span = Span::merge(tokenSpan(sizeofTok), tokenSpan(previousToken()));
         return node;
     }
@@ -1021,7 +1407,13 @@ std::unique_ptr<ASTNode> Parser::parsePrimary() {
         return node;
     }
 
-    addError(peek().line, "Expected expression");
+    if (current.type == TokenType::AT || lexeme(current) == "@") {
+        advance();
+        addError(current.line, "unexpected '@' in expression", &current);
+        return nullptr;
+    }
+
+    addError(peek().line, "Expected expression", &current);
     return nullptr;
 }
 
@@ -1031,35 +1423,40 @@ std::unique_ptr<ASTNode> Parser::parsePostfix() {
         return nullptr;
     }
 
+    uint32_t chain = 0;
     while (true) {
+        if (++chain > kMaxChain) {
+            addError(peek().line, "expression too long");
+            return nullptr;
+        }
+
         std::vector<TypeSpec> callGenerics;
         if (canStartGenericArgs()) {
             const std::size_t savedCursor = cursor;
+            const uint32_t savedPendingGreater = pendingGreaterCount;
             const std::size_t savedErrors = errors.size();
-            auto parsedGens = parseGenericArgs();
-            if (errors.size() == savedErrors && peek().type == TokenType::LPAREN) {
+            const std::size_t savedDiagnostics = diagnostics.size();
+            const std::size_t savedParserDiag = diagnosticSnapshotSize();
+            std::vector<TypeSpec> parsedGens;
+            {
+                SpeculativeGuard guard(speculativeParse);
+                parsedGens = parseGenericArgs();
+            }
+            if (errors.size() == savedErrors &&
+                diagnostics.size() == savedDiagnostics &&
+                diagnosticSnapshotSize() == savedParserDiag &&
+                peek().type == TokenType::LPAREN) {
                 callGenerics = std::move(parsedGens);
                 node->span = Span::merge(node->span, tokenSpan(previousToken()));
             } else {
                 cursor = savedCursor;
-                errors.resize(savedErrors);
+                pendingGreaterCount = savedPendingGreater;
+                rollbackDiagnostics(savedErrors, savedDiagnostics, savedParserDiag);
             }
         }
 
         if (match(TokenType::LPAREN)) {
-            std::string callName;
-            if (auto* varNode = dynamic_cast<VariableASTNode*>(node.get())) {
-                callName = varNode->name;
-            } else if (auto* scopeNode = dynamic_cast<ScopeResolutionASTNode*>(node.get())) {
-                if (!scopeNode->path.empty()) {
-                    callName = scopeNode->path.back();
-                }
-                if (callGenerics.empty() && !scopeNode->genericArgs.empty()) {
-                    callGenerics = scopeNode->genericArgs;
-                }
-            } else if (auto* fieldNode = dynamic_cast<FieldAccessASTNode*>(node.get())) {
-                callName = fieldNode->field;
-            }
+            std::string callName = extractCallNameFromCallee(node.get(), callGenerics, callGenerics);
             node = parseFunctionCall(std::move(callName), std::move(callGenerics), std::move(node));
             if (!node) {
                 return nullptr;
@@ -1097,6 +1494,12 @@ std::unique_ptr<ASTNode> Parser::parsePostfix() {
 }
 
 std::unique_ptr<ASTNode> Parser::parseUnary() {
+    DepthGuard guard(depth);
+    if (depth > kMaxDepth) {
+        addError(peek().line, "nesting too deep");
+        return nullptr;
+    }
+
     if (match(TokenType::MINUS)) {
         const Token opTok = previousToken();
         auto operand = parseUnary();
@@ -1159,8 +1562,15 @@ std::unique_ptr<ASTNode> Parser::parseUnary() {
 
     return parsePostfix();
 }
+
 std::unique_ptr<ASTNode> Parser::parseNot() {
-    if (match(TokenType::NOT) || match(TokenType::BANG )) {
+    DepthGuard guard(depth);
+    if (depth > kMaxDepth) {
+        addError(peek().line, "nesting too deep");
+        return nullptr;
+    }
+
+    if (match(TokenType::NOT) || match(TokenType::BANG)) {
         const Token opTok = previousToken();
         auto operand = parseNot();
         if (!operand) {
@@ -1174,10 +1584,14 @@ std::unique_ptr<ASTNode> Parser::parseNot() {
     return parseUnary();
 }
 
-
 std::unique_ptr<ASTNode> Parser::parseCast() {
     auto node = parseNot();
+    uint32_t chain = 0;
     while (match(TokenType::AS)) {
+        if (++chain > kMaxChain) {
+            addError(peek().line, "expression too long");
+            return nullptr;
+        }
         TypeSpec target = parseTypeSpec();
         if (!node) {
             return nullptr;
@@ -1197,11 +1611,17 @@ std::unique_ptr<ASTNode> Parser::parseBinaryExpression(int minPrecedence) {
         return nullptr;
     }
 
+    uint32_t chain = 0;
     while (true) {
         const Token op = peek();
         const int prec = getBinaryPrecedence(op.type);
         if (prec < minPrecedence) {
             break;
+        }
+
+        if (++chain > kMaxChain) {
+            addError(peek().line, "expression too long");
+            return nullptr;
         }
 
         advance();
@@ -1229,6 +1649,12 @@ std::unique_ptr<ASTNode> Parser::parseBinaryExpression(int minPrecedence) {
 }
 
 std::unique_ptr<ASTNode> Parser::parseAssignment() {
+    DepthGuard guard(depth);
+    if (depth > kMaxDepth) {
+        addError(peek().line, "nesting too deep");
+        return nullptr;
+    }
+
     auto lhs = parseBinaryExpression(1);
     if (!lhs) {
         return nullptr;
@@ -1244,7 +1670,7 @@ std::unique_ptr<ASTNode> Parser::parseAssignment() {
 
         std::string targetName;
         if (!extractAssignableTargetName(lhs.get(), targetName)) {
-            addError(opTok.line, "Invalid assignment target");
+            addError(opTok.line, "Invalid assignment target", &opTok);
             return nullptr;
         }
 
@@ -1264,622 +1690,66 @@ std::unique_ptr<ASTNode> Parser::parseAssignment() {
 }
 
 std::unique_ptr<ASTNode> Parser::parseExpression() {
+    DepthGuard guard(depth);
+    if (depth > kMaxDepth) {
+        addError(peek().line, "nesting too deep");
+        return nullptr;
+    }
     return parseAssignment();
 }
-std::unique_ptr<ASTNode> Parser::parseModuleDecl() {
-    const Token modTok = consume(TokenType::MODULE, "Expected 'module'");
-    auto path = parseScopedPath();
-    const Span anchor = Span::merge(tokenSpan(modTok), tokenSpan(previousToken()));
-    consumeExpectedSemicolon("Expected ';' after module declaration", &anchor);
-    auto node = std::make_unique<ModuleDeclASTNode>(std::move(path));
-    node->span = Span::merge(tokenSpan(modTok), tokenSpan(previousToken()));
-    return node;
-}
 
-std::unique_ptr<ASTNode> Parser::parseImportDecl() {
-    const Token impTok = consume(TokenType::IMPORT, "Expected 'import'");
-    auto path = parseScopedPath();
-    const Span anchor = Span::merge(tokenSpan(impTok), tokenSpan(previousToken()));
-    consumeExpectedSemicolon("Expected ';' after import declaration", &anchor);
-    auto node = std::make_unique<ImportDeclASTNode>(std::move(path));
-    node->span = Span::merge(tokenSpan(impTok), tokenSpan(previousToken()));
-    return node;
-}
+std::unique_ptr<ProgramASTNode> Parser::parse() {
+    cursor = 0u;
+    pendingGreaterCount = 0u;
+    depth = 0u;
+    speculativeParse = false;
+    errors.clear();
+    diagnostics.clear();
+    parserDiag.clear();
 
-std::unique_ptr<ASTNode> Parser::parseStructDecl() {
-    const Token structTok = consume(TokenType::STRUCT, "Expected 'struct'");
-    const Token nameTok = consume(TokenType::IDENTIFIER, "Expected struct name");
-    auto generics = parseGenericParams();
-    consume(TokenType::LBRACE, "Expected '{' after struct name");
+    auto program = std::make_unique<ProgramASTNode>();
+    const Token firstTok = peek();
+    Span lastSp = tokenSpan(firstTok);
 
-    std::vector<StructFieldDecl> fields;
-    while (peek().type != TokenType::RBRACE && peek().type != TokenType::END_OF_FILE) {
-        const Token fieldName = consume(TokenType::IDENTIFIER, "Expected field name in struct");
-        consume(TokenType::COLON, "Expected ':' after field name");
-        TypeSpec fieldType = parseTypeSpec();
-        fields.push_back(StructFieldDecl{std::string(lexeme(fieldName)), std::move(fieldType)});
-        if (!match(TokenType::COMMA)) {
+    while (peek().type != TokenType::END_OF_FILE) {
+        if (errors.size() >= kMaxErrors) {
             break;
         }
-    }
-
-    const Token rbraceTok = consume(TokenType::RBRACE, "Expected '}' after struct body");
-    if (nameTok.length == 0) {
-        return nullptr;
-    }
-    auto node = std::make_unique<StructDeclASTNode>(
-        std::string(lexeme(nameTok)),
-        std::move(generics),
-        std::move(fields)
-    );
-    const Span endSpan = rbraceTok.length > 0 ? tokenSpan(rbraceTok) : tokenSpan(previousToken());
-    node->span = Span::merge(tokenSpan(structTok), endSpan);
-    return node;
-}
-
-std::unique_ptr<ASTNode> Parser::parseUnionDecl() {
-    const Token unionTok = consume(TokenType::UNION, "Expected 'union'");
-    const Token nameTok = consume(TokenType::IDENTIFIER, "Expected union name");
-    auto generics = parseGenericParams();
-    consume(TokenType::LBRACE, "Expected '{' after union name");
-
-    std::vector<StructFieldDecl> fields;
-    while (peek().type != TokenType::RBRACE && peek().type != TokenType::END_OF_FILE) {
-        const Token fieldName = consume(TokenType::IDENTIFIER, "Expected field name in union");
-        consume(TokenType::COLON, "Expected ':' after field name");
-        TypeSpec fieldType = parseTypeSpec();
-        fields.push_back(StructFieldDecl{std::string(lexeme(fieldName)), std::move(fieldType)});
-        if (!match(TokenType::COMMA)) {
-            break;
-        }
-    }
-
-    const Token rbraceTok = consume(TokenType::RBRACE, "Expected '}' after union body");
-    if (nameTok.length == 0) {
-        return nullptr;
-    }
-    auto node = std::make_unique<UnionDeclASTNode>(
-        std::string(lexeme(nameTok)),
-        std::move(generics),
-        std::move(fields)
-    );
-    const Span endSpan = rbraceTok.length > 0 ? tokenSpan(rbraceTok) : tokenSpan(previousToken());
-    node->span = Span::merge(tokenSpan(unionTok), endSpan);
-    return node;
-}
-
-std::unique_ptr<ASTNode> Parser::parseEnumDecl() {
-    const Token enumTok = consume(TokenType::ENUM, "Expected 'enum'");
-    const Token nameTok = consume(TokenType::IDENTIFIER, "Expected enum name");
-    auto generics = parseGenericParams();
-    consume(TokenType::LBRACE, "Expected '{' after enum name");
-
-    std::vector<std::string> variants;
-    while (peek().type != TokenType::RBRACE && peek().type != TokenType::END_OF_FILE) {
-        const Token variantTok = consume(TokenType::IDENTIFIER, "Expected enum variant name");
-        if (variantTok.length > 0) {
-            variants.emplace_back(lexeme(variantTok));
-        }
-        if (!match(TokenType::COMMA)) {
-            break;
-        }
-    }
-
-    const Token rbraceTok = consume(TokenType::RBRACE, "Expected '}' after enum body");
-    if (nameTok.length == 0) {
-        return nullptr;
-    }
-    auto node = std::make_unique<EnumDeclASTNode>(
-        std::string(lexeme(nameTok)),
-        std::move(generics),
-        std::move(variants)
-    );
-    const Span endSpan = rbraceTok.length > 0 ? tokenSpan(rbraceTok) : tokenSpan(previousToken());
-    node->span = Span::merge(tokenSpan(enumTok), endSpan);
-    return node;
-}
-
-std::unique_ptr<ASTNode> Parser::parseImplBlock() {
-    const Token implTok = consume(TokenType::IMPL, "Expected 'impl'");
-    auto generics = parseGenericParams();
-    const Token targetTok = consume(TokenType::IDENTIFIER, "Expected target type name in impl");
-    consume(TokenType::LBRACE, "Expected '{' after impl target type");
-
-    std::vector<std::unique_ptr<FunctionASTNode>> methods;
-    while (peek().type != TokenType::RBRACE && peek().type != TokenType::END_OF_FILE) {
-        if (peek().type == TokenType::DO) {
-            auto fn = parseFunction(true);
-            if (fn) {
-                methods.push_back(std::move(fn));
-            }
+        const std::size_t before = cursor;
+        auto stmt = parseStatement();
+        if (stmt) {
+            lastSp = stmt->span;
+            program->statements.push_back(std::move(stmt));
         } else {
-            const Token bad = advance();
-            addError(bad.line, "Expected method ('do') inside impl block");
-        }
-    }
-
-    const Token rbraceTok = consume(TokenType::RBRACE, "Expected '}' after impl block");
-    if (targetTok.length == 0) {
-        return nullptr;
-    }
-    auto node = std::make_unique<ImplBlockASTNode>(
-        std::string(lexeme(targetTok)),
-        std::move(generics),
-        std::move(methods)
-    );
-    const Span endSpan = rbraceTok.length > 0 ? tokenSpan(rbraceTok) : tokenSpan(previousToken());
-    node->span = Span::merge(tokenSpan(implTok), endSpan);
-    return node;
-}
-
-std::unique_ptr<ASTNode> Parser::parseExternFunction() {
-    const Token extTok = consume(TokenType::EXTERN, "Expected 'extern'");
-    auto fn = parseFunction(false);
-    if (!fn) {
-        return nullptr;
-    }
-    fn->isExtern = true;
-    fn->span = Span::merge(tokenSpan(extTok), fn->span);
-    return fn;
-}
-
-std::unique_ptr<ASTNode> Parser::parseMatchStatement() {
-    const Token matchTok = consume(TokenType::MATCH, "Expected 'match'");
-    auto scrutinee = parseExpression();
-    if (!scrutinee) {
-        skipUntil(TokenType::LBRACE);
-    }
-    consume(TokenType::LBRACE, "Expected '{' after match expression");
-
-    std::vector<std::unique_ptr<MatchArmASTNode>> arms;
-    while (peek().type != TokenType::RBRACE && peek().type != TokenType::END_OF_FILE) {
-        auto pattern = parsePattern();
-        if (!pattern) {
-            skipUntil(TokenType::COMMA, TokenType::RBRACE);
-            match(TokenType::COMMA);
-            continue;
-        }
-        const Span patSpan = pattern->span;
-        consume(TokenType::FAT_ARROW, "Expected '=>' in match arm");
-
-        if (peek().type == TokenType::LBRACE) {
-            advance(); // '{'
-            Span blockSpan;
-            auto blockStmts = parseBlock("Expected '}' after match arm block", &blockSpan);
-            match(TokenType::COMMA);
-            auto arm = std::make_unique<MatchArmASTNode>(
-                std::move(pattern),
-                std::move(blockStmts)
-            );
-            arm->span = Span::merge(patSpan, blockSpan);
-            arms.push_back(std::move(arm));
-        } else {
-            auto armExpr = parseExpression();
-            match(TokenType::COMMA);
-            if (armExpr) {
-                const Span exprSpan = armExpr->span;
-                auto arm = std::make_unique<MatchArmASTNode>(
-                    std::move(pattern),
-                    std::move(armExpr)
-                );
-                arm->span = Span::merge(patSpan, exprSpan);
-                arms.push_back(std::move(arm));
+            synchronize();
+            if (cursor == before && peek().type != TokenType::END_OF_FILE) {
+                lastSp = tokenSpan(peek());
+                advance();
             }
         }
     }
 
-    const Token rbraceTok = consume(TokenType::RBRACE, "Expected '}' after match arms");
-    if (!scrutinee) {
-        return nullptr;
-    }
-    auto node = std::make_unique<MatchASTNode>(std::move(scrutinee), std::move(arms));
-    const Span endSpan = rbraceTok.length > 0 ? tokenSpan(rbraceTok) : tokenSpan(previousToken());
-    node->span = Span::merge(tokenSpan(matchTok), endSpan);
-    return node;
-}
-
-std::unique_ptr<ASTNode> Parser::parseContinue() {
-    const Token contTok = consume(TokenType::CONTINUE, "Expected 'continue'");
-    Token endTok = contTok;
-    if (peek().type != TokenType::SEMICOLON) {
-        addError(contTok.line, "Expected ';' after 'continue'");
-        recoverToStatementEnd();
-    } else {
-        endTok = advance();
-    }
-    auto node = std::make_unique<ContinueASTNode>();
-    node->span = Span::merge(tokenSpan(contTok), tokenSpan(endTok));
-    return node;
-}
-
-std::unique_ptr<ASTNode> Parser::parseBreak() {
-    const Token brkTok = consume(TokenType::BREAK, "Expected 'break'");
-    Token endTok = brkTok;
-    if (peek().type != TokenType::SEMICOLON) {
-        addError(brkTok.line, "Expected ';' after 'break'");
-        recoverToStatementEnd();
-    } else {
-        endTok = advance();
-    }
-    auto node = std::make_unique<BreakASTNode>();
-    node->span = Span::merge(tokenSpan(brkTok), tokenSpan(endTok));
-    return node;
-}
-
-std::unique_ptr<ASTNode> Parser::parseWhile() {
-    const Token whileTok = consume(TokenType::WHILE, "Expected 'while'");
-    consumeOpeningParenthesis();
-    auto condition = parseExpression();
-    if (!condition) {
-        skipUntil(TokenType::RPAREN);
-        match(TokenType::RPAREN);
-    } else {
-        consumeClosingParenthesis("Expected ')' after while condition");
-    }
-    consume(TokenType::LBRACE, "Expected '{' before while body");
-
-    Span blockSpan;
-    auto statements = parseBlock("Expected '}' after while body", &blockSpan);
-
-    if (condition) {
-        auto node = std::make_unique<WhileASTNode>(
-            std::move(condition),
-            std::move(statements)
-        );
-        node->span = Span::merge(tokenSpan(whileTok), blockSpan);
-        return node;
-    }
-
-    return nullptr;
-}
-
-std::unique_ptr<ASTNode> Parser::parseFor() {
-    const Token forTok = consume(TokenType::FOR, "Expected 'for'");
-    consumeOpeningParenthesis();
-
-    auto initialization = parseVariableDeclaration(false, false);
-    if (!initialization) {
-        skipUntil(TokenType::SEMICOLON, TokenType::RPAREN);
-        if (!match(TokenType::SEMICOLON)) {
-            addError(peek().line, "Expected ';' after for initialization");
-        }
-    }
-
-    auto condition = parseExpression();
-    if (!condition) {
-        skipUntil(TokenType::SEMICOLON, TokenType::RPAREN);
-        if (!match(TokenType::SEMICOLON)) {
-            addError(peek().line, "Expected ';' after for condition");
-        }
-    } else {
-        const Span condSpan = condition->span;
-        consumeExpectedSemicolon("Expected ';' after for condition", &condSpan);
-    }
-
-    const Token nameToken = consume(
-        TokenType::IDENTIFIER,
-        "Expected variable name in for update"
-    );
-
-    std::string assignOp = "=";
-    if (peek().type == TokenType::EQUAL || isCompoundAssignToken(peek().type)) {
-        assignOp = std::string(lexeme(advance()));
-    } else {
-        consume(TokenType::EQUAL, "Expected '=' after variable name in for update");
-    }
-
-    std::unique_ptr<ASTNode> updateValue;
-    const TokenType afterEqual = peek().type;
-    if (afterEqual != TokenType::RPAREN &&
-        afterEqual != TokenType::LBRACE &&
-        afterEqual != TokenType::END_OF_FILE) {
-        updateValue = parseExpression();
-    }
-
-    std::unique_ptr<ASTNode> update;
-    if (nameToken.length > 0 && updateValue) {
-        const Span updSpan = Span::merge(tokenSpan(nameToken), updateValue->span);
-        auto updNode = std::make_unique<AssignmentASTNode>(
-            std::string(lexeme(nameToken)),
-            std::move(updateValue),
-            std::move(assignOp)
-        );
-        updNode->span = updSpan;
-        update = std::move(updNode);
-    } else {
-        skipUntil(TokenType::RPAREN);
-    }
-
-    consumeClosingParenthesis("Expected ')' after for clauses");
-    consume(TokenType::LBRACE, "Expected '{' before for body");
-
-    Span blockSpan;
-    auto statements = parseBlock("Expected '}' after for body", &blockSpan);
-
-    if (initialization && condition) {
-        auto node = std::make_unique<ForASTNode>(
-            std::move(initialization),
-            std::move(condition),
-            std::move(update),
-            std::move(statements)
-        );
-        node->span = Span::merge(tokenSpan(forTok), blockSpan);
-        return node;
-    }
-
-    return nullptr;
-}
-
-std::unique_ptr<FunctionASTNode> Parser::parseFunction(bool isMethod) {
-    const Token doTok = consume(TokenType::DO, "Expected 'do'");
-    const Token nameToken = consume(TokenType::IDENTIFIER, "Expected function name");
-    auto generics = parseGenericParams();
-    consumeOpeningParenthesis();
-
-    std::vector<std::unique_ptr<ParameterASTNode>> parameters;
-
-    if (peek().type != TokenType::RPAREN) {
-        while (true) {
-            const Token startParamTok = peek();
-            bool paramMut = match(TokenType::MUT);
-
-            if (peek().type == TokenType::SELF) {
-                const Token selfTok = advance();
-                auto param = std::make_unique<ParameterASTNode>("self", TypeSpec("self"), true, paramMut);
-                param->span = Span::merge(tokenSpan(startParamTok), tokenSpan(selfTok));
-                parameters.push_back(std::move(param));
-            } else {
-                const Token parameterName = consume(
-                    TokenType::IDENTIFIER,
-                    "Expected parameter name"
-                );
-                consume(TokenType::COLON, "Expected ':' after parameter name");
-                TypeSpec paramType = parseTypeSpec();
-                const Token endParamTok = previousToken();
-
-                auto param = std::make_unique<ParameterASTNode>(
-                    std::string(lexeme(parameterName)),
-                    std::move(paramType),
-                    false,
-                    paramMut
-                );
-                const Token firstTok = parameterName.length > 0 ? parameterName : startParamTok;
-                param->span = Span::merge(tokenSpan(firstTok), tokenSpan(endParamTok));
-                parameters.push_back(std::move(param));
-            }
-
-            if (!match(TokenType::COMMA)) {
-                break;
-            }
-        }
-    }
-
-    consumeClosingParenthesis("Expected ')' after function parameters");
-
-    TypeSpec returnTypeSpec("void");
-    if (match(TokenType::ARROW)) {
-        returnTypeSpec = parseTypeSpec();
-    }
-
-    std::vector<std::unique_ptr<ASTNode>> statements;
-    Span endSpan = tokenSpan(previousToken());
-    if (match(TokenType::SEMICOLON)) {
-        const Token semiTok = previousToken();
-        endSpan = tokenSpan(semiTok);
-        (void)isMethod;
-    } else {
-        consume(TokenType::LBRACE, "Expected '{' before function body");
-        statements = parseBlock("Expected '}' after function body", &endSpan);
-    }
-
-    if (nameToken.length == 0) {
-        return nullptr;
-    }
-
-    auto fn = std::make_unique<FunctionASTNode>(
-        std::string(lexeme(nameToken)),
-        std::move(returnTypeSpec),
-        std::move(parameters),
-        std::move(statements),
-        std::move(generics),
-        false
-    );
-    fn->span = Span::merge(tokenSpan(doTok), endSpan);
-    return fn;
-}
-
-std::unique_ptr<ASTNode> Parser::parseVariableDeclaration(bool isConst, bool isStatic) {
-    Token startTok = peek();
-    bool isMut = false;
-    if (!isConst && !isStatic) {
-        isMut = match(TokenType::MUT);
-        if (!isMut) {
-            startTok = consume(TokenType::LET, "Expected 'let' or 'mut'");
-        } else {
-            startTok = previousToken();
-        }
-    } else if (isConst) {
-        startTok = consume(TokenType::CONST, "Expected 'const'");
-    } else if (isStatic) {
-        startTok = consume(TokenType::STATIC, "Expected 'static'");
-    }
-
-    if (!isMut && match(TokenType::MUT)) {
-        isMut = true;
-    }
-
-    const Token nameToken = consume(TokenType::IDENTIFIER, "Expected variable name");
-    consume(TokenType::COLON, "Expected ':' after variable name");
-
-    TypeSpec typeSpec = parseTypeSpec();
-
-    bool hasInit = false;
-    std::unique_ptr<ASTNode> value;
-    if (match(TokenType::EQUAL)) {
-        hasInit = true;
-        value = parseExpression();
-    } else if (isConst) {
-        addError(peek().line, "Expected '=' initializer for const declaration");
-    }
-
-    const Span anchor = Span::merge(
-        tokenSpan(startTok),
-        value ? value->span : tokenSpan(previousToken())
-    );
-    if (!hasInit || value != nullptr) {
-        consumeExpectedSemicolon("Expected ';' after variable declaration", &anchor);
-    } else {
-        recoverToStatementEnd();
-    }
-
-    if (nameToken.length > 0) {
-        auto node = std::make_unique<VariableDeclarationASTNode>(
-            std::string(lexeme(nameToken)),
-            std::move(typeSpec),
-            std::move(value),
-            isMut,
-            isConst,
-            isStatic
-        );
-        const Span endSpan = previousToken().type == TokenType::SEMICOLON
-            ? tokenSpan(previousToken())
-            : anchor;
-        node->span = Span::merge(tokenSpan(startTok), endSpan);
-        return node;
-    }
-
-    recoverToStatementEnd();
-    return nullptr;
-}
-
-std::unique_ptr<ASTNode> Parser::parseReturn() {
-    const Token retTok = consume(TokenType::RETURN, "Expected 'return'");
-    if (match(TokenType::SEMICOLON)) {
-        const Token semiTok = previousToken();
-        auto node = std::make_unique<ReturnASTNode>(nullptr);
-        node->span = Span::merge(tokenSpan(retTok), tokenSpan(semiTok));
-        return node;
-    }
-    auto value = parseExpression();
-    if (!value) {
-        recoverToStatementEnd();
-        return nullptr;
-    }
-    const Span valSpan = value->span;
-    consumeExpectedSemicolon("Expected ';' after return expression", &valSpan);
-    auto node = std::make_unique<ReturnASTNode>(std::move(value));
-    const Span endSpan = previousToken().type == TokenType::SEMICOLON
-        ? tokenSpan(previousToken())
-        : valSpan;
-    node->span = Span::merge(tokenSpan(retTok), endSpan);
-    return node;
-}
-
-std::unique_ptr<ASTNode> Parser::parseIfStatement() {
-    const Token ifTok = consume(TokenType::IF, "Expected 'if'");
-    consumeOpeningParenthesis();
-    auto condition = parseExpression();
-    if (!condition) {
-        skipUntil(TokenType::RPAREN);
-        match(TokenType::RPAREN);
-    } else {
-        consumeClosingParenthesis("Expected ')' after if condition");
-    }
-    consume(TokenType::LBRACE, "Expected '{' before if body");
-
-    Span endSpan;
-    auto statements = parseBlock("Expected '}' after if body", &endSpan);
-    std::vector<std::unique_ptr<ASTNode>> elseStatements;
-
-    if (match(TokenType::ELSE)) {
-        if (peek().type == TokenType::IF) {
-            auto elseIfNode = parseIfStatement();
-            if (elseIfNode) {
-                endSpan = elseIfNode->span;
-                elseStatements.push_back(std::move(elseIfNode));
-            }
-        } else {
-            consume(TokenType::LBRACE, "Expected '{' before else body");
-            elseStatements = parseBlock("Expected '}' after else body", &endSpan);
-        }
-    }
-
-    if (condition) {
-        auto node = std::make_unique<IfASTNode>(
-            std::move(condition),
-            std::move(statements),
-            std::move(elseStatements)
-        );
-        node->span = Span::merge(tokenSpan(ifTok), endSpan);
-        return node;
-    }
-
-    return nullptr;
-}
-
-std::unique_ptr<ASTNode> Parser::parsePrintStatement() {
-    const Token priTok = consume(TokenType::PRI, "Expected 'pri'");
-    std::unique_ptr<ASTNode> expr;
-
-    if (match(TokenType::LPAREN)) {
-        expr = parseExpression();
-        consumeClosingParenthesis("Expected ')' after pri argument");
-    } else {
-        const uint32_t openingLine = peek().line;
-        const uint32_t openingColumn = peek().column;
-        const uint32_t openingOffset = peek().offset;
-        expr = parseExpression();
-
-        if (!expr ||
-            (peek().type != TokenType::SEMICOLON &&
-             peek().type != TokenType::RBRACE &&
-             peek().type != TokenType::END_OF_FILE)) {
-            addDiagnostic(4, openingLine, openingColumn, openingOffset);
-            if (peek().type != TokenType::SEMICOLON &&
-                peek().type != TokenType::RBRACE &&
-                peek().type != TokenType::END_OF_FILE) {
-                skipUntil(TokenType::SEMICOLON, TokenType::RBRACE);
-            }
-        }
-    }
-
-    if (expr) {
-        const Span exprSpan = expr->span;
-        consumeExpectedSemicolon("Expected ';' after pri statement", &exprSpan);
-        auto node = std::make_unique<PrintASTNode>(std::move(expr));
-        const Span endSpan = previousToken().type == TokenType::SEMICOLON
-            ? tokenSpan(previousToken())
-            : exprSpan;
-        node->span = Span::merge(tokenSpan(priTok), endSpan);
-        return node;
-    }
-
-    recoverToStatementEnd();
-    return nullptr;
-}
-
-std::unique_ptr<ASTNode> Parser::parseIdentifierStatement() {
-    auto expr = parseExpression();
-    if (!expr) {
-        recoverToStatementEnd();
-        return nullptr;
-    }
-    const Span exprSpan = expr->span;
-    consumeExpectedSemicolon("Expected ';' after expression statement", &exprSpan);
-    if (previousToken().type == TokenType::SEMICOLON) {
-        expr->span = Span::merge(exprSpan, tokenSpan(previousToken()));
-    }
-    return expr;
+    const Token endTok = peek();
+    program->span = program->statements.empty()
+        ? Span::merge(tokenSpan(firstTok), tokenSpan(endTok))
+        : Span::merge(program->statements.front()->span, lastSp);
+    return program;
 }
 
 std::unique_ptr<ASTNode> Parser::parseStatement() {
-    const Token current = peek();
+    DepthGuard guard(depth);
+    if (depth > kMaxDepth) {
+        addError(peek().line, "nesting too deep");
+        return nullptr;
+    }
 
-    switch (current.type) {
+    switch (peek().type) {
         case TokenType::MODULE:
             return parseModuleDecl();
         case TokenType::IMPORT:
             return parseImportDecl();
+        case TokenType::TYPE:
+            return parseTypeAlias();
         case TokenType::STRUCT:
             return parseStructDecl();
         case TokenType::UNION:
@@ -1890,89 +1760,625 @@ std::unique_ptr<ASTNode> Parser::parseStatement() {
             return parseImplBlock();
         case TokenType::EXTERN:
             return parseExternFunction();
-        case TokenType::MATCH:
-            return parseMatchStatement();
-        case TokenType::WHILE:
-            return parseWhile();
-        case TokenType::FOR:
-            return parseFor();
-        case TokenType::BREAK:
-            return parseBreak();
-        case TokenType::CONTINUE:
-            return parseContinue();
         case TokenType::DO:
-            return parseFunction(false);
+            return parseFunction(false, true);
         case TokenType::LET:
-        case TokenType::MUT:
-            return parseVariableDeclaration(false, false);
+        case TokenType::MUT: {
+            const bool isMut = match(TokenType::MUT);
+            if (isMut && peek().type != TokenType::IDENTIFIER) {
+                cursor = cursor > 0u ? cursor - 1u : 0u;
+                return parseVariableDeclaration(false, false);
+            }
+            if (!isMut) {
+                match(TokenType::LET);
+            }
+            const bool mutFlag = isMut || match(TokenType::MUT);
+            auto decl = std::make_unique<VariableDeclarationASTNode>(
+                "",
+                TypeSpec{},
+                nullptr,
+                mutFlag,
+                false,
+                false
+            );
+            const Token startTok = cursor > 0u ? tokens[cursor - 1u] : peek();
+            if (peek().type == TokenType::IDENTIFIER) {
+                decl->name = std::string(lexeme(advance()));
+            } else {
+                const Token cur = peek();
+                addError(cur.line, "expected variable name after declaration keyword", &cur);
+            }
+            if (match(TokenType::COLON)) {
+                decl->typeSpec = parseTypeSpec();
+                decl->type = decl->typeSpec.name;
+            }
+            if (match(TokenType::EQUAL)) {
+                decl->value = parseExpression();
+            }
+            const Span startSp = tokenSpan(startTok);
+            consumeExpectedSemicolon("after variable declaration", &startSp);
+            decl->span = Span::merge(startSp, tokenSpan(previousToken()));
+            return decl;
+        }
         case TokenType::CONST:
             return parseVariableDeclaration(true, false);
         case TokenType::STATIC:
             return parseVariableDeclaration(false, true);
-        case TokenType::RETURN:
-            return parseReturn();
+        case TokenType::MATCH:
+            return parseMatchStatement();
         case TokenType::IF:
             return parseIfStatement();
+        case TokenType::WHILE:
+            return parseWhile();
+        case TokenType::FOR:
+            return parseFor();
+        case TokenType::LOOP:
+            return parseLoop();
+        case TokenType::RETURN:
+            return parseReturn();
+        case TokenType::BREAK:
+            return parseBreak();
+        case TokenType::CONTINUE:
+            return parseContinue();
         case TokenType::PRI:
             return parsePrintStatement();
         case TokenType::IDENTIFIER:
-        case TokenType::SELF:
-        case TokenType::LPAREN:
-        case TokenType::MULTIPLY:
             return parseIdentifierStatement();
-        case TokenType::RBRACE:
-            addError(current.line, "Unexpected '}'");
-            advance();
-            return nullptr;
         default: {
-            const Token tok = advance();
-            addError(tok.line, "Unknown statement type at: " + std::string(lexeme(tok)));
-            synchronize();
+            const Token startTok = peek();
+            auto expr = parseExpression();
+            if (expr) {
+                const Span startSp = tokenSpan(startTok);
+                consumeExpectedSemicolon("after expression", &startSp);
+                expr->span = Span::merge(startSp, tokenSpan(previousToken()));
+                return expr;
+            }
+            if (startTok.type != TokenType::END_OF_FILE) {
+                addError(startTok.line, "Unknown statement type at: " + clip(lexeme(startTok)), &startTok);
+                recoverToStatementEnd();
+            }
             return nullptr;
         }
     }
 }
 
-std::unique_ptr<ProgramASTNode> Parser::parse() {
-    auto program = std::make_unique<ProgramASTNode>();
-    bool hasFirst = false;
-    Span firstSpan;
-    Span lastSpan;
+std::unique_ptr<ASTNode> Parser::parseModuleDecl() {
+    const Token kwTok = advance();
+    auto path = parseScopedPath();
+    const Span startSp = tokenSpan(kwTok);
+    consumeExpectedSemicolon("after module declaration", &startSp);
+    auto node = std::make_unique<ModuleDeclASTNode>(std::move(path));
+    node->span = Span::merge(startSp, tokenSpan(previousToken()));
+    return node;
+}
 
-    while (peek().type != TokenType::END_OF_FILE) {
-        const std::size_t previousCursor = cursor;
-        auto statement = parseStatement();
+std::unique_ptr<ASTNode> Parser::parseImportDecl() {
+    const Token kwTok = advance();
+    auto path = parseScopedPath();
+    const Span startSp = tokenSpan(kwTok);
+    consumeExpectedSemicolon("after import declaration", &startSp);
+    auto node = std::make_unique<ImportDeclASTNode>(std::move(path));
+    node->span = Span::merge(startSp, tokenSpan(previousToken()));
+    return node;
+}
 
-        if (statement) {
-            if (!hasFirst) {
-                firstSpan = statement->span;
-                hasFirst = true;
-            }
-            lastSpan = statement->span;
-            program->statements.push_back(std::move(statement));
-        }
+std::unique_ptr<ASTNode> Parser::parseTypeAlias() {
+    const Token kwTok = advance();
+    std::string name;
+    if (peek().type == TokenType::IDENTIFIER) {
+        name = std::string(lexeme(advance()));
+    } else {
+        const Token cur = peek();
+        addError(cur.line, "expected type alias name after 'type'", &cur);
+    }
 
-        if (cursor == previousCursor) {
-            synchronize();
-            if (cursor == previousCursor && peek().type != TokenType::END_OF_FILE) {
+    auto genParams = parseGenericParams();
+    consume(TokenType::EQUAL, "expected '=' in type alias declaration");
+    TypeSpec targetType = parseTypeSpec();
+
+    const Span startSp = tokenSpan(kwTok);
+    consumeExpectedSemicolon("after type alias declaration", &startSp);
+    auto node = std::make_unique<TypeAliasASTNode>(
+        std::move(name),
+        std::move(targetType),
+        std::move(genParams)
+    );
+    node->span = Span::merge(startSp, tokenSpan(previousToken()));
+    return node;
+}
+
+std::vector<StructFieldDecl> Parser::parseRecordFields(const char* missingCloseMsg) {
+    std::vector<StructFieldDecl> fields;
+    if (match(TokenType::LBRACE)) {
+        while (peek().type != TokenType::END_OF_FILE && peek().type != TokenType::RBRACE) {
+            if (peek().type == TokenType::IDENTIFIER) {
+                StructFieldDecl field;
+                field.name = std::string(lexeme(advance()));
+                consume(TokenType::COLON, "expected ':' after field name");
+                field.type = parseTypeSpec();
+                fields.push_back(std::move(field));
+                if (!match(TokenType::COMMA) && !match(TokenType::SEMICOLON)) {
+                    break;
+                }
+            } else {
                 advance();
             }
         }
+        consume(TokenType::RBRACE, missingCloseMsg);
     }
-
-    if (hasFirst) {
-        program->span = Span::merge(firstSpan, lastSpan);
-    }
-
-    return program;
+    match(TokenType::SEMICOLON);
+    return fields;
 }
 
-const std::vector<std::string>& Parser::getErrors() const noexcept {
-    return errors;
+std::unique_ptr<ASTNode> Parser::parseStructDecl() {
+    const Token kwTok = advance();
+    std::string name;
+    if (peek().type == TokenType::IDENTIFIER) {
+        name = std::string(lexeme(advance()));
+    } else {
+        const Token cur = peek();
+        addError(cur.line, "expected struct name", &cur);
+    }
+    auto genParams = parseGenericParams();
+    auto fields = parseRecordFields("expected '}' to close struct declaration");
+    auto node = std::make_unique<StructDeclASTNode>(std::move(name), std::move(genParams), std::move(fields));
+    node->span = Span::merge(tokenSpan(kwTok), tokenSpan(previousToken()));
+    return node;
 }
 
-const std::vector<Diagnostic>& Parser::getDiagnostics() const noexcept {
-    return diagnostics;
+std::unique_ptr<ASTNode> Parser::parseUnionDecl() {
+    const Token kwTok = advance();
+    std::string name;
+    if (peek().type == TokenType::IDENTIFIER) {
+        name = std::string(lexeme(advance()));
+    } else {
+        const Token cur = peek();
+        addError(cur.line, "expected union name", &cur);
+    }
+    auto genParams = parseGenericParams();
+    auto fields = parseRecordFields("expected '}' to close union declaration");
+    auto node = std::make_unique<UnionDeclASTNode>(std::move(name), std::move(genParams), std::move(fields));
+    node->span = Span::merge(tokenSpan(kwTok), tokenSpan(previousToken()));
+    return node;
+}
+
+std::unique_ptr<ASTNode> Parser::parseEnumDecl() {
+    const Token kwTok = advance();
+    std::string name;
+    if (peek().type == TokenType::IDENTIFIER) {
+        name = std::string(lexeme(advance()));
+    } else {
+        const Token cur = peek();
+        addError(cur.line, "expected enum name", &cur);
+    }
+    auto genParams = parseGenericParams();
+    std::vector<std::string> variants;
+    if (match(TokenType::LBRACE)) {
+        while (peek().type != TokenType::END_OF_FILE && peek().type != TokenType::RBRACE) {
+            if (peek().type == TokenType::IDENTIFIER) {
+                variants.push_back(std::string(lexeme(advance())));
+                if (!match(TokenType::COMMA)) {
+                    break;
+                }
+            } else {
+                advance();
+            }
+        }
+        consume(TokenType::RBRACE, "expected '}' to close enum declaration");
+    }
+    match(TokenType::SEMICOLON);
+    auto node = std::make_unique<EnumDeclASTNode>(std::move(name), std::move(genParams), std::move(variants));
+    node->span = Span::merge(tokenSpan(kwTok), tokenSpan(previousToken()));
+    return node;
+}
+
+std::unique_ptr<ASTNode> Parser::parseImplBlock() {
+    const Token kwTok = advance();
+    auto genParams = parseGenericParams();
+    std::string targetType;
+    if (peek().type == TokenType::IDENTIFIER || isPrimitiveTypeToken(peek().type)) {
+        targetType = std::string(lexeme(advance()));
+    } else {
+        const Token cur = peek();
+        addError(cur.line, "expected target type in impl block", &cur);
+    }
+
+    std::vector<std::unique_ptr<FunctionASTNode>> methods;
+    if (match(TokenType::LBRACE)) {
+        while (peek().type != TokenType::END_OF_FILE && peek().type != TokenType::RBRACE) {
+            if (peek().type == TokenType::DO) {
+                auto fn = parseFunction(true, true);
+                if (fn) {
+                    methods.push_back(std::move(fn));
+                }
+            } else {
+                advance();
+            }
+        }
+        consume(TokenType::RBRACE, "expected '}' to close impl block");
+    }
+
+    auto node = std::make_unique<ImplBlockASTNode>(std::move(targetType), std::move(genParams), std::move(methods));
+    node->span = Span::merge(tokenSpan(kwTok), tokenSpan(previousToken()));
+    return node;
+}
+
+std::unique_ptr<ASTNode> Parser::parseExternFunction() {
+    const Token kwTok = advance();
+    if (peek().type == TokenType::STRING_LITERAL) {
+        advance();
+    }
+    auto fn = parseFunction(false, true);
+    if (fn) {
+        fn->isExtern = true;
+        fn->span = Span::merge(tokenSpan(kwTok), fn->span);
+    }
+    return fn;
+}
+
+std::unique_ptr<ASTNode> Parser::parseMatchStatement() {
+    const Token kwTok = advance();
+    auto scrutinee = parseExpression();
+    const Token openBrace = peek();
+    if (!match(TokenType::LBRACE)) {
+        parserDiag.reportMissingToken(openBrace, &kwTok, lexeme(openBrace), lexeme(kwTok), "expected '{' to start match arms");
+        if (!speculativeParse && errors.size() < kMaxErrors) {
+            errors.push_back("expected '{' to start match arms");
+        }
+        recoverToStatementEnd();
+        return nullptr;
+    }
+
+    std::vector<std::unique_ptr<MatchArmASTNode>> arms;
+    while (peek().type != TokenType::END_OF_FILE && peek().type != TokenType::RBRACE) {
+        const std::size_t armStart = cursor;
+        auto pat = parsePattern();
+        consume(TokenType::FAT_ARROW, "expected '=>' after match pattern");
+
+        std::unique_ptr<MatchArmASTNode> armNode;
+        if (match(TokenType::LBRACE)) {
+            Span blkSp;
+            auto blkStmts = parseBlock("expected '}' to close match arm block", &blkSp);
+            const Span sp = pat ? Span::merge(pat->span, blkSp) : blkSp;
+            armNode = std::make_unique<MatchArmASTNode>(std::move(pat), std::move(blkStmts));
+            armNode->span = sp;
+        } else {
+            auto bodyExpr = parseExpression();
+            const Span endSp = bodyExpr ? bodyExpr->span : tokenSpan(previousToken());
+            const Span sp = pat ? Span::merge(pat->span, endSp) : endSp;
+            armNode = std::make_unique<MatchArmASTNode>(std::move(pat), std::move(bodyExpr));
+            armNode->span = sp;
+        }
+
+        if (armNode) {
+            arms.push_back(std::move(armNode));
+        }
+
+        if (match(TokenType::COMMA)) {
+            continue;
+        }
+        if (peek().type == TokenType::RBRACE) {
+            break;
+        }
+        if (cursor == armStart && peek().type != TokenType::END_OF_FILE) {
+            advance();
+        }
+    }
+
+    consume(TokenType::RBRACE, "expected '}' to close match statement");
+    auto matchNode = std::make_unique<MatchASTNode>(std::move(scrutinee), std::move(arms));
+    matchNode->span = Span::merge(tokenSpan(kwTok), tokenSpan(previousToken()));
+    return matchNode;
+}
+
+std::unique_ptr<ASTNode> Parser::parseIfStatement() {
+    DepthGuard guard(depth);
+    if (depth > kMaxDepth) {
+        addError(peek().line, "nesting too deep");
+        return nullptr;
+    }
+
+    const Token kwTok = advance();
+    consumeOpeningParenthesis();
+    auto cond = parseExpression();
+    consumeClosingParenthesis("after if condition");
+
+    Span thenSp;
+    std::vector<std::unique_ptr<ASTNode>> thenStmts;
+    if (match(TokenType::LBRACE)) {
+        thenStmts = parseBlock("expected '}' to close if block", &thenSp);
+    } else {
+        reportMissingBrace(peek(), kwTok, "expected '{' to start if block", thenSp);
+    }
+
+    std::vector<std::unique_ptr<ASTNode>> elseStmts;
+    Span endSp = thenSp;
+
+    if (match(TokenType::ELSE)) {
+        const Token elseTok = previousToken();
+        if (peek().type == TokenType::IF) {
+            auto elseIf = parseIfStatement();
+            if (elseIf) {
+                endSp = elseIf->span;
+                elseStmts.push_back(std::move(elseIf));
+            }
+        } else if (match(TokenType::LBRACE)) {
+            Span eSp;
+            elseStmts = parseBlock("expected '}' to close else block", &eSp);
+            endSp = eSp;
+        } else {
+            reportMissingBrace(peek(), elseTok, "expected '{' to start else block", endSp);
+        }
+    }
+
+    auto node = std::make_unique<IfASTNode>(std::move(cond), std::move(thenStmts), std::move(elseStmts));
+    node->span = Span::merge(tokenSpan(kwTok), endSp);
+    return node;
+}
+
+std::unique_ptr<ASTNode> Parser::parsePrintStatement() {
+    const Token kwTok = advance();
+    std::unique_ptr<ASTNode> expr;
+    if (match(TokenType::LPAREN)) {
+        expr = parseExpression();
+        consumeClosingParenthesis("after print argument");
+    } else {
+        expr = parseExpression();
+    }
+    const Span startSp = tokenSpan(kwTok);
+    consumeExpectedSemicolon("after print statement", &startSp);
+    auto node = std::make_unique<PrintASTNode>(std::move(expr));
+    node->span = Span::merge(startSp, tokenSpan(previousToken()));
+    return node;
+}
+
+std::unique_ptr<ASTNode> Parser::parseIdentifierStatement() {
+    const std::size_t savedCursor = cursor;
+    const uint32_t savedPendingGreater = pendingGreaterCount;
+    const std::size_t savedErr = errors.size();
+    const std::size_t savedDiag = diagnostics.size();
+    const std::size_t savedPDiag = diagnosticSnapshotSize();
+
+    auto expr = parseExpression();
+    if (expr) {
+        const Span startSp = tokenSpan(tokens[savedCursor]);
+        consumeExpectedSemicolon("after expression statement", &startSp);
+        expr->span = Span::merge(startSp, tokenSpan(previousToken()));
+        return expr;
+    }
+
+    rollbackDiagnostics(savedErr, savedDiag, savedPDiag);
+    cursor = savedCursor;
+    pendingGreaterCount = savedPendingGreater;
+    const Token tok = advance();
+    addError(tok.line, "unexpected identifier '" + clip(lexeme(tok)) + "'", &tok);
+    recoverToStatementEnd();
+    return nullptr;
+}
+
+std::unique_ptr<FunctionASTNode> Parser::parseFunction(bool isMethod, bool allowForwardDecl) {
+    const Token kwTok = advance();
+    std::string fnName;
+    if (peek().type == TokenType::IDENTIFIER) {
+        fnName = std::string(lexeme(advance()));
+    } else {
+        const Token cur = peek();
+        addError(cur.line, "expected function name after 'do'", &cur);
+        recoverToStatementEnd();
+        return nullptr;
+    }
+
+    auto genParams = parseGenericParams();
+    consumeOpeningParenthesis();
+
+    std::vector<std::unique_ptr<ParameterASTNode>> params;
+    if (peek().type != TokenType::RPAREN) {
+        do {
+            bool paramMut = match(TokenType::MUT);
+            if (peek().type == TokenType::SELF || (peek().type == TokenType::IDENTIFIER && lexeme(peek()) == "self")) {
+                const Token selfTok = advance();
+                TypeSpec selfSpec("Self");
+                selfSpec.isMutable = paramMut;
+                auto pNode = std::make_unique<ParameterASTNode>("self", std::move(selfSpec), true, paramMut);
+                pNode->span = tokenSpan(selfTok);
+                params.push_back(std::move(pNode));
+                continue;
+            }
+
+            std::string pName;
+            Token nameTok = peek();
+            if (peek().type == TokenType::IDENTIFIER) {
+                nameTok = advance();
+                pName = std::string(lexeme(nameTok));
+            } else {
+                addError(nameTok.line, "expected parameter name", &nameTok);
+            }
+
+            TypeSpec pType;
+            if (match(TokenType::COLON)) {
+                pType = parseTypeSpec();
+            }
+            auto pNode = std::make_unique<ParameterASTNode>(std::move(pName), std::move(pType), false, paramMut);
+            pNode->span = Span::merge(tokenSpan(nameTok), tokenSpan(previousToken()));
+            params.push_back(std::move(pNode));
+        } while (match(TokenType::COMMA));
+    }
+
+    consumeClosingParenthesis("after function parameters");
+
+    TypeSpec retSpec("void");
+    if (match(TokenType::ARROW)) {
+        retSpec = parseTypeSpec();
+    }
+
+    std::vector<std::unique_ptr<ASTNode>> bodyStmts;
+    Span endSp = tokenSpan(previousToken());
+
+    if (match(TokenType::LBRACE)) {
+        bodyStmts = parseBlock("expected '}' to close function body", &endSp);
+    } else if (allowForwardDecl) {
+        consumeExpectedSemicolon("after function declaration");
+        endSp = tokenSpan(previousToken());
+    } else {
+        reportMissingBrace(peek(), kwTok, "expected '{' to start function body", endSp);
+    }
+
+    auto fn = std::make_unique<FunctionASTNode>(
+        std::move(fnName),
+        std::move(retSpec),
+        std::move(params),
+        std::move(bodyStmts),
+        std::move(genParams),
+        false,
+        isMethod
+    );
+    fn->span = Span::merge(tokenSpan(kwTok), endSp);
+    return fn;
+}
+
+std::unique_ptr<ASTNode> Parser::parseVariableDeclaration(bool isConst, bool isStatic) {
+    const Token kwTok = advance();
+    const bool isMut = match(TokenType::MUT);
+
+    std::string varName;
+    if (peek().type == TokenType::IDENTIFIER) {
+        varName = std::string(lexeme(advance()));
+    } else {
+        const Token cur = peek();
+        addError(cur.line, "expected identifier in variable declaration", &cur);
+    }
+
+    TypeSpec tSpec;
+    if (match(TokenType::COLON)) {
+        tSpec = parseTypeSpec();
+    }
+
+    std::unique_ptr<ASTNode> initVal;
+    if (match(TokenType::EQUAL)) {
+        initVal = parseExpression();
+    }
+
+    const Span startSp = tokenSpan(kwTok);
+    consumeExpectedSemicolon("after variable declaration", &startSp);
+    auto node = std::make_unique<VariableDeclarationASTNode>(
+        std::move(varName),
+        std::move(tSpec),
+        std::move(initVal),
+        isMut,
+        isConst,
+        isStatic
+    );
+    node->span = Span::merge(startSp, tokenSpan(previousToken()));
+    return node;
+}
+
+std::unique_ptr<ASTNode> Parser::parseReturn() {
+    const Token kwTok = advance();
+    std::unique_ptr<ASTNode> val;
+    if (peek().type != TokenType::SEMICOLON &&
+        peek().type != TokenType::END_OF_FILE &&
+        peek().type != TokenType::RBRACE) {
+        val = parseExpression();
+    }
+    const Span startSp = tokenSpan(kwTok);
+    consumeExpectedSemicolon("after return statement", &startSp);
+    auto node = std::make_unique<ReturnASTNode>(std::move(val));
+    node->span = Span::merge(startSp, tokenSpan(previousToken()));
+    return node;
+}
+
+std::unique_ptr<ASTNode> Parser::parseWhile() {
+    const Token kwTok = advance();
+    consumeOpeningParenthesis();
+    auto cond = parseExpression();
+    consumeClosingParenthesis("after while condition");
+    Span blkSp;
+    std::vector<std::unique_ptr<ASTNode>> stmts;
+    if (match(TokenType::LBRACE)) {
+        stmts = parseBlock("expected '}' to close while loop body", &blkSp);
+    } else {
+        reportMissingBrace(peek(), kwTok, "expected '{' to start while loop body", blkSp);
+    }
+    auto node = std::make_unique<WhileASTNode>(std::move(cond), std::move(stmts));
+    node->span = Span::merge(tokenSpan(kwTok), blkSp);
+    return node;
+}
+
+std::unique_ptr<ASTNode> Parser::parseFor() {
+    const Token kwTok = advance();
+    consumeOpeningParenthesis();
+
+    std::unique_ptr<ASTNode> initNode;
+    if (peek().type != TokenType::SEMICOLON) {
+        if (peek().type == TokenType::LET || peek().type == TokenType::MUT) {
+            initNode = parseVariableDeclaration(false, false);
+        } else {
+            initNode = parseExpression();
+            consumeExpectedSemicolon("after for loop initializer");
+        }
+    } else {
+        match(TokenType::SEMICOLON);
+    }
+
+    std::unique_ptr<ASTNode> condNode;
+    if (peek().type != TokenType::SEMICOLON) {
+        condNode = parseExpression();
+    }
+    consumeExpectedSemicolon("after for loop condition");
+
+    std::unique_ptr<ASTNode> updNode;
+    if (peek().type != TokenType::RPAREN) {
+        updNode = parseExpression();
+    }
+    consumeClosingParenthesis("after for loop clauses");
+
+    Span blkSp;
+    std::vector<std::unique_ptr<ASTNode>> stmts;
+    if (match(TokenType::LBRACE)) {
+        stmts = parseBlock("expected '}' to close for loop body", &blkSp);
+    } else {
+        reportMissingBrace(peek(), kwTok, "expected '{' to start for loop body", blkSp);
+    }
+    auto node = std::make_unique<ForASTNode>(
+        std::move(initNode),
+        std::move(condNode),
+        std::move(updNode),
+        std::move(stmts)
+    );
+    node->span = Span::merge(tokenSpan(kwTok), blkSp);
+    return node;
+}
+
+std::unique_ptr<ASTNode> Parser::parseLoop() {
+    const Token kwTok = advance();
+    Span blkSp;
+    std::vector<std::unique_ptr<ASTNode>> stmts;
+    if (match(TokenType::LBRACE)) {
+        stmts = parseBlock("expected '}' to close loop body", &blkSp);
+    } else {
+        reportMissingBrace(peek(), kwTok, "expected '{' to start loop body", blkSp);
+    }
+    auto node = std::make_unique<LoopASTNode>(std::move(stmts));
+    node->span = Span::merge(tokenSpan(kwTok), blkSp);
+    return node;
+}
+
+std::unique_ptr<ASTNode> Parser::parseBreak() {
+    const Token kwTok = advance();
+    const Span startSp = tokenSpan(kwTok);
+    consumeExpectedSemicolon("after break statement", &startSp);
+    auto node = std::make_unique<BreakASTNode>();
+    node->span = Span::merge(startSp, tokenSpan(previousToken()));
+    return node;
+}
+
+std::unique_ptr<ASTNode> Parser::parseContinue() {
+    const Token kwTok = advance();
+    const Span startSp = tokenSpan(kwTok);
+    consumeExpectedSemicolon("after continue statement", &startSp);
+    auto node = std::make_unique<ContinueASTNode>();
+    node->span = Span::merge(startSp, tokenSpan(previousToken()));
+    return node;
 }
 
 } // namespace stobx

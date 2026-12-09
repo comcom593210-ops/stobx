@@ -1,6 +1,7 @@
 #ifndef CODEGEN_H
 #define CODEGEN_H
 
+#include "CodeGenDiag.h"
 #include "Parser.h"
 
 #include <llvm/IR/BasicBlock.h>
@@ -10,18 +11,23 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Type.h>
 #include <llvm/IR/Value.h>
-#include <unordered_set>
 
 #include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 class CodeGen : public stobx::ASTVisitor {
 public:
     CodeGen();
     ~CodeGen() override = default;
+
+    void setSourceContext(std::string filePath, std::string sourceText);
+    const std::vector<stobx::CodeGenDiagnostic>& diagnostics() const noexcept;
+    std::string formatDiagnostics(bool useColor = false, bool includePoison = false) const;
+    std::string formatDiagnosticsJson() const;
 
     void generate(stobx::ProgramASTNode* program);
     void printIR();
@@ -94,12 +100,20 @@ private:
     std::unique_ptr<llvm::Module> module;
     std::unique_ptr<llvm::IRBuilder<>> builder;
 
+    std::string diagFilePath_ = "<input>";
+    std::string diagSourceText_;
+    std::vector<stobx::CodeGenDiagnostic> diagnostics_;
+
+    std::string currentModulePrefix;
+    std::unordered_map<std::string, std::string> importedAliases;
+    std::unordered_set<std::string> importedSymbols;
+
     std::vector<std::unordered_map<std::string, VariableInfo>> scopes;
     std::unordered_map<std::string, FunctionInfo> functionTable;
     std::unordered_map<std::string, StructInfo> structTable;
     std::unordered_map<std::string, long long> enumConstants;
     std::unordered_set<std::string> enumTypes;
-    
+
     std::vector<llvm::BasicBlock*> breakTargets;
     std::vector<llvm::BasicBlock*> continueTargets;
 
@@ -122,6 +136,12 @@ private:
     llvm::Value* trueString = nullptr;
     llvm::Value* falseString = nullptr;
 
+    uint32_t nodeLine(const stobx::ASTNode* node) const noexcept;
+    uint32_t nodeCol(const stobx::ASTNode* node) const noexcept;
+    std::vector<std::string> collectVisibleVariableNames() const;
+    std::vector<std::string> collectKnownFunctionNames() const;
+    void recordDiag(stobx::CodeGenDiagnostic diag);
+
     void initPrintHelpers();
     void pushScope();
     void popScope();
@@ -132,6 +152,10 @@ private:
     void createDeadContinuationBlock(llvm::Function* fn, const char* name);
     void verifyCurrentModule();
 
+    std::string applyModulePrefix(const std::string& name) const;
+    std::string getFunctionSymbolName(const std::string& name) const;
+    std::string resolveImportedOrPrefixedName(const std::string& name) const;
+
     static bool isFloatTypeName(const std::string& typeName) noexcept;
     static bool isSignedIntTypeName(const std::string& typeName) noexcept;
     static bool isUnsignedIntTypeName(const std::string& typeName) noexcept;
@@ -139,15 +163,19 @@ private:
     static bool isPointerTypeName(const std::string& typeName) noexcept;
     static std::string stripPointerPrefix(const std::string& typeName, int* outDepth = nullptr);
     static std::string inferPointeeTypeName(const std::string& typeName);
-    static std::string resolveTypeName(const stobx::TypeSpec& spec, std::string_view fallback);
+    std::string resolveTypeName(const stobx::TypeSpec& spec, std::string_view fallback) const;
     static std::string inferTypeNameFromLLVMType(
         llvm::Type* ty,
         bool preferUnsigned = false,
         bool isString = false
     );
 
-    llvm::Type* getTypeFromName(const std::string& typeName);
-    llvm::Type* getTypeFromSpec(const stobx::TypeSpec& spec, std::string_view fallback = {});
+    llvm::Type* getTypeFromName(const std::string& typeName, const stobx::ASTNode* origin = nullptr);
+    llvm::Type* getTypeFromSpec(
+        const stobx::TypeSpec& spec,
+        std::string_view fallback = {},
+        const stobx::ASTNode* origin = nullptr
+    );
     llvm::Function* getPrintfFunction();
 
     void predeclareFunction(const stobx::FunctionASTNode& fnNode, const std::string& effectiveName);
@@ -163,7 +191,9 @@ private:
     llvm::Value* castValueToType(
         llvm::Value* value,
         const std::string& targetTypeName,
-        llvm::Type* targetType
+        llvm::Type* targetType,
+        const stobx::ASTNode* origin = nullptr,
+        std::string_view exprText = {}
     );
 
     std::string inferExpressionTypeName(stobx::ASTNode* node, llvm::Value* val);
@@ -176,3 +206,4 @@ private:
 };
 
 #endif
+

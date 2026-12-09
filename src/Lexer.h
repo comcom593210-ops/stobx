@@ -1,4 +1,7 @@
+
 #pragma once
+
+#include "LexerDiag.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -38,7 +41,6 @@ enum class TokenType : uint8_t {
     AND,
     OR,
     NOT,
-    BANG,
     AS,
     SIZEOF,
 
@@ -72,6 +74,7 @@ enum class TokenType : uint8_t {
     STRING_LITERAL,
 
     // Operators
+    BANG,
     PLUS,
     MINUS,
     MULTIPLY,
@@ -148,10 +151,15 @@ const char* tokenTypeName(TokenType type) noexcept;
 
 struct LexDiagnostic {
     std::string message;
+    std::string suggestion;
+    std::string beforePreview;
+    std::string afterPreview;
     uint32_t offset = 0;
     uint32_t line = 1;
     uint32_t column = 1;
+    uint32_t length = 1;
     LexSeverity severity = LexSeverity::Error;
+    bool hasPreview = false;
 };
 
 struct Token {
@@ -177,15 +185,24 @@ static_assert(sizeof(Token) <= 20, "Token size exceeded expected limit");
 
 class Lexer {
 public:
-    explicit Lexer(std::string_view src) noexcept;
+    explicit Lexer(std::string_view src, std::string_view filePath = "<source>") noexcept;
 
     [[nodiscard]] std::vector<Token> tokenize();
     [[nodiscard]] const std::vector<LexDiagnostic>& diagnostics() const noexcept {
         return diagnostics_;
     }
+    [[nodiscard]] bool hasErrors() const noexcept {
+        for (const auto& d : diagnostics_) {
+            if (d.severity == LexSeverity::Error) {
+                return true;
+            }
+        }
+        return false;
+    }
 
 private:
     std::string_view source;
+    std::string filePath_;
     std::vector<LexDiagnostic> diagnostics_;
     std::size_t cursor = 0;
     uint32_t line = 1;
@@ -211,7 +228,11 @@ private:
         uint32_t errOffset,
         uint32_t errLine,
         uint32_t errColumn,
-        LexSeverity severity = LexSeverity::Error
+        LexSeverity severity = LexSeverity::Error,
+        uint32_t length = 1,
+        std::string suggestion = {},
+        std::string beforePreview = {},
+        std::string afterPreview = {}
     );
 
     bool scanEscapeBody() noexcept;
@@ -220,19 +241,10 @@ private:
     bool isBidiControl(std::size_t at) const noexcept;
     bool warnIfInvisibleCodepoint(std::size_t at, const char* contextMessage);
 
-    // Returns NUMBER / FLOAT_LITERAL / HEX_LITERAL / BINARY_LITERAL, or INVALID_NUMBER on malformed literal.
     Token scanNumber();
-
-    // Returns STRING_LITERAL / INVALID_CHAR, or UNTERMINATED_STRING if EOF or newline/CR is reached before closing quote.
     Token scanString();
-
-    // Returns CHAR_LITERAL, or UNTERMINATED_CHAR / INVALID_CHAR if malformed or unclosed.
     Token scanChar();
-
-    // Returns a keyword, literal keyword, or IDENTIFIER, or INVALID_CHAR with diagnostic on bad UTF-8/invisible char.
     Token scanIdentifierOrKeyword();
-
-    // Consumes invalid UTF-8 byte(s) and returns INVALID_CHAR.
     Token scanInvalidUtf8Sequence(uint32_t startOffset, uint32_t startLine, uint32_t startColumn);
 
     static constexpr bool isAsciiDigit(char c) noexcept {
@@ -265,4 +277,3 @@ private:
 };
 
 } // namespace stobx
-

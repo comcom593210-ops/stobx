@@ -1,3 +1,4 @@
+
 #include "CodeGen.h"
 #include "CorrectionEngine.h"
 #include "DiagnosticUI.h"
@@ -140,7 +141,15 @@ std::size_t clampDiagnosticOffset(
     );
 }
 
+bool hasParserErrors(const Parser& parser) noexcept {
+    return parser.getParserDiag().hasErrors() || !parser.getErrors().empty();
+}
+
 void printParserErrors(const Parser& parser) {
+    if (parser.getParserDiag().hasErrors()) {
+        std::cerr << parser.getParserDiag().formatAll();
+        return;
+    }
     for (const auto& error : parser.getErrors()) {
         std::cerr << error << "\n";
     }
@@ -166,13 +175,16 @@ int main(int argc, char* argv[]) {
     try {
         std::string sourceCode = readFileContents(opts.inputPath);
 
-        Lexer lexer(sourceCode);
+        Lexer lexer(sourceCode, opts.inputPath);
         auto tokens = lexer.tokenize();
+        if (lexer.hasErrors()) {
+            return 1;
+        }
 
-        Parser parser(tokens, sourceCode);
+        Parser parser(tokens, sourceCode, opts.inputPath);
         auto ast = parser.parse();
 
-        if (!parser.getErrors().empty()) {
+        if (hasParserErrors(parser)) {
             printParserErrors(parser);
         }
 
@@ -229,16 +241,19 @@ int main(int argc, char* argv[]) {
 
             if (anyFileModified) {
                 sourceCode = currentSourceCode;
-                Lexer updatedLexer(sourceCode);
+                Lexer updatedLexer(sourceCode, opts.inputPath);
                 tokens = updatedLexer.tokenize();
-                Parser updatedParser(tokens, sourceCode);
+                if (updatedLexer.hasErrors()) {
+                    return 1;
+                }
+                Parser updatedParser(tokens, sourceCode, opts.inputPath);
 
                 ast = updatedParser.parse();
                 parser = std::move(updatedParser);
             }
         }
 
-        if (!parser.getErrors().empty()) {
+        if (hasParserErrors(parser)) {
             if (anyFileModified) {
                 printParserErrors(parser);
             }
@@ -284,8 +299,16 @@ int main(int argc, char* argv[]) {
         }
 
         CodeGen codegen;
-        codegen.generate(ast.get());
-        codegen.printIR();
+        codegen.setSourceContext(opts.inputPath, sourceCode);
+        try {
+            codegen.generate(ast.get());
+            codegen.printIR();
+        } catch (...) {
+            if (!codegen.diagnostics().empty()) {
+                std::cerr << codegen.formatDiagnostics();
+            }
+            throw;
+        }
 
         if (std::filesystem::exists(defaultLlPath, fsErr) && defaultLlPath != targetLlPath) {
             std::filesystem::rename(defaultLlPath, targetLlPath, fsErr);
@@ -338,4 +361,4 @@ int main(int argc, char* argv[]) {
 
     return 0;
 }
-
+// STOPX

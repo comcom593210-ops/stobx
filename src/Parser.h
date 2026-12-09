@@ -1,12 +1,15 @@
+
 #ifndef STOBX_PARSER_H
 #define STOBX_PARSER_H
 
 #include "Lexer.h"
 #include "Diagnostic.h"
 #include "DiagnosticEngine.h"
+#include "ParserDiag.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -38,11 +41,12 @@ struct Span {
             uint32_t colAfterNewline = 1u;
             bool sawNewline = false;
             for (std::size_t i = 0; i < scanLen; ++i) {
+                const unsigned char b = static_cast<unsigned char>(tokenText[i]);
                 if (tokenText[i] == '\n') {
                     ++endLine;
                     colAfterNewline = 1u;
                     sawNewline = true;
-                } else if (sawNewline) {
+                } else if (sawNewline && (b & 0xC0u) != 0x80u) {
                     ++colAfterNewline;
                 }
             }
@@ -119,6 +123,50 @@ struct TypeSpec {
     TypeSpec& operator=(TypeSpec&&) noexcept = default;
 };
 
+enum class NodeKind {
+    Number,
+    String,
+    CharLiteral,
+    BoolLiteral,
+    NullLiteral,
+    Variable,
+    ScopeResolution,
+    FieldAccess,
+    Index,
+    Try,
+    FunctionCall,
+    Unary,
+    Cast,
+    SizeOf,
+    Binary,
+    Print,
+    Assignment,
+    Program,
+    ModuleDecl,
+    ImportDecl,
+    TypeAlias,
+    StructDecl,
+    UnionDecl,
+    EnumDecl,
+    WildcardPattern,
+    LiteralPattern,
+    IdentifierPattern,
+    PathPattern,
+    MatchArm,
+    Match,
+    If,
+    While,
+    For,
+    Loop,
+    Break,
+    Continue,
+    Parameter,
+    Function,
+    ImplBlock,
+    VariableDeclaration,
+    Return
+};
+
 class ASTVisitor;
 
 class ASTNode {
@@ -126,6 +174,7 @@ public:
     Span span;
 
     virtual ~ASTNode() = default;
+    virtual NodeKind kind() const noexcept = 0;
     virtual void accept(ASTVisitor& visitor) = 0;
 };
 
@@ -138,6 +187,7 @@ public:
         : value(std::move(value)),
           literalKind(kind) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::Number; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -148,6 +198,7 @@ public:
     explicit StringASTNode(std::string value)
         : value(std::move(value)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::String; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -158,6 +209,7 @@ public:
     explicit CharLiteralASTNode(std::string value)
         : value(std::move(value)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::CharLiteral; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -168,6 +220,7 @@ public:
     explicit BoolLiteralASTNode(bool value)
         : value(value) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::BoolLiteral; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -175,6 +228,7 @@ class NullLiteralASTNode : public ASTNode {
 public:
     NullLiteralASTNode() = default;
 
+    NodeKind kind() const noexcept override { return NodeKind::NullLiteral; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -185,6 +239,7 @@ public:
     explicit VariableASTNode(std::string name)
         : name(std::move(name)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::Variable; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -200,6 +255,7 @@ public:
         : path(std::move(path)),
           genericArgs(std::move(genericArgs)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::ScopeResolution; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -212,6 +268,7 @@ public:
         : object(std::move(object)),
           field(std::move(field)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::FieldAccess; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -224,6 +281,7 @@ public:
         : target(std::move(target)),
           index(std::move(index)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::Index; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -234,6 +292,7 @@ public:
     explicit TryASTNode(std::unique_ptr<ASTNode> operand)
         : operand(std::move(operand)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::Try; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -255,6 +314,7 @@ public:
           genericArgs(std::move(genericArgs)),
           arguments(std::move(arguments)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::FunctionCall; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -267,6 +327,7 @@ public:
         : op(std::move(op)),
           operand(std::move(operand)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::Unary; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -279,6 +340,7 @@ public:
         : expression(std::move(expression)),
           targetType(std::move(targetType)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::Cast; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -296,6 +358,7 @@ public:
         : isTypeTarget(false),
           targetExpr(std::move(expr)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::SizeOf; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -314,6 +377,7 @@ public:
           left(std::move(left)),
           right(std::move(right)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::Binary; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -324,6 +388,7 @@ public:
     explicit PrintASTNode(std::unique_ptr<ASTNode> expression)
         : expression(std::move(expression)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::Print; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -345,6 +410,7 @@ public:
           op(std::move(op)),
           value(std::move(value)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::Assignment; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -352,6 +418,7 @@ class ProgramASTNode : public ASTNode {
 public:
     std::vector<std::unique_ptr<ASTNode>> statements;
 
+    NodeKind kind() const noexcept override { return NodeKind::Program; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -362,6 +429,7 @@ public:
     explicit ModuleDeclASTNode(std::vector<std::string> path)
         : path(std::move(path)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::ModuleDecl; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -372,6 +440,26 @@ public:
     explicit ImportDeclASTNode(std::vector<std::string> path)
         : path(std::move(path)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::ImportDecl; }
+    void accept(ASTVisitor& visitor) override;
+};
+
+class TypeAliasASTNode : public ASTNode {
+public:
+    std::string name;
+    std::vector<std::string> genericParams;
+    TypeSpec targetType;
+
+    TypeAliasASTNode(
+        std::string name,
+        TypeSpec targetType,
+        std::vector<std::string> genericParams = {}
+    )
+        : name(std::move(name)),
+          genericParams(std::move(genericParams)),
+          targetType(std::move(targetType)) {}
+
+    NodeKind kind() const noexcept override { return NodeKind::TypeAlias; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -395,6 +483,7 @@ public:
           genericParams(std::move(genericParams)),
           fields(std::move(fields)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::StructDecl; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -413,6 +502,7 @@ public:
           genericParams(std::move(genericParams)),
           fields(std::move(fields)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::UnionDecl; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -431,6 +521,7 @@ public:
           genericParams(std::move(genericParams)),
           variants(std::move(variants)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::EnumDecl; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -443,6 +534,7 @@ class WildcardPatternASTNode : public PatternASTNode {
 public:
     WildcardPatternASTNode() = default;
 
+    NodeKind kind() const noexcept override { return NodeKind::WildcardPattern; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -453,6 +545,7 @@ public:
     explicit LiteralPatternASTNode(std::unique_ptr<ASTNode> literal)
         : literal(std::move(literal)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::LiteralPattern; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -465,6 +558,7 @@ public:
         : name(std::move(name)),
           isMutable(isMutable) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::IdentifierPattern; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -475,6 +569,7 @@ public:
     explicit PathPatternASTNode(std::vector<std::string> path)
         : path(std::move(path)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::PathPattern; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -501,6 +596,7 @@ public:
           hasBlockBody(true),
           bodyStatements(std::move(bodyStatements)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::MatchArm; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -516,6 +612,7 @@ public:
         : scrutinee(std::move(scrutinee)),
           arms(std::move(arms)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::Match; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -534,6 +631,7 @@ public:
           statements(std::move(statements)),
           elseStatements(std::move(elseStatements)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::If; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -549,6 +647,7 @@ public:
         : condition(std::move(condition)),
           statements(std::move(statements)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::While; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -570,13 +669,25 @@ public:
           update(std::move(update)),
           statements(std::move(statements)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::For; }
     void accept(ASTVisitor& visitor) override;
 };
 
+class LoopASTNode : public ASTNode {
+public:
+    std::vector<std::unique_ptr<ASTNode>> statements;
+
+    explicit LoopASTNode(std::vector<std::unique_ptr<ASTNode>> statements)
+        : statements(std::move(statements)) {}
+
+    NodeKind kind() const noexcept override { return NodeKind::Loop; }
+    void accept(ASTVisitor& visitor) override;
+};
 class BreakASTNode : public ASTNode {
 public:
     BreakASTNode() = default;
 
+    NodeKind kind() const noexcept override { return NodeKind::Break; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -584,6 +695,7 @@ class ContinueASTNode : public ASTNode {
 public:
     ContinueASTNode() = default;
 
+    NodeKind kind() const noexcept override { return NodeKind::Continue; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -602,6 +714,7 @@ public:
           isSelf(isSelf),
           isMutable(isMutable) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::Parameter; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -612,6 +725,7 @@ public:
     TypeSpec returnTypeSpec;
     std::string returnType;
     bool isExtern = false;
+    bool isMethod = false;
 
     std::vector<std::unique_ptr<ParameterASTNode>> parameters;
     std::vector<std::unique_ptr<ASTNode>> statements;
@@ -622,16 +736,19 @@ public:
         std::vector<std::unique_ptr<ParameterASTNode>> parameters,
         std::vector<std::unique_ptr<ASTNode>> statements,
         std::vector<std::string> genericParams = {},
-        bool isExtern = false
+        bool isExtern = false,
+        bool isMethod = false
     )
         : name(std::move(name)),
           genericParams(std::move(genericParams)),
           returnTypeSpec(std::move(returnTypeSpec)),
           returnType(this->returnTypeSpec.name),
           isExtern(isExtern),
+          isMethod(isMethod),
           parameters(std::move(parameters)),
           statements(std::move(statements)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::Function; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -650,6 +767,7 @@ public:
           genericParams(std::move(genericParams)),
           methods(std::move(methods)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::ImplBlock; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -679,6 +797,7 @@ public:
           isConst(isConst),
           isStatic(isStatic) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::VariableDeclaration; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -689,6 +808,7 @@ public:
     explicit ReturnASTNode(std::unique_ptr<ASTNode> value)
         : value(std::move(value)) {}
 
+    NodeKind kind() const noexcept override { return NodeKind::Return; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -716,6 +836,7 @@ public:
     virtual void visit(ProgramASTNode& node) = 0;
     virtual void visit(ModuleDeclASTNode& node) = 0;
     virtual void visit(ImportDeclASTNode& node) = 0;
+    virtual void visit(TypeAliasASTNode& node) = 0;
     virtual void visit(StructDeclASTNode& node) = 0;
     virtual void visit(UnionDeclASTNode& node) = 0;
     virtual void visit(EnumDeclASTNode& node) = 0;
@@ -728,6 +849,7 @@ public:
     virtual void visit(IfASTNode& node) = 0;
     virtual void visit(WhileASTNode& node) = 0;
     virtual void visit(ForASTNode& node) = 0;
+    virtual void visit(LoopASTNode& node) = 0;
     virtual void visit(BreakASTNode& node) = 0;
     virtual void visit(ContinueASTNode& node) = 0;
     virtual void visit(ParameterASTNode& node) = 0;
@@ -763,6 +885,7 @@ public:
     void visit(ProgramASTNode& node) override;
     void visit(ModuleDeclASTNode& node) override;
     void visit(ImportDeclASTNode& node) override;
+    void visit(TypeAliasASTNode& node) override;
     void visit(StructDeclASTNode& node) override;
     void visit(UnionDeclASTNode& node) override;
     void visit(EnumDeclASTNode& node) override;
@@ -775,6 +898,7 @@ public:
     void visit(IfASTNode& node) override;
     void visit(WhileASTNode& node) override;
     void visit(ForASTNode& node) override;
+    void visit(LoopASTNode& node) override;
     void visit(BreakASTNode& node) override;
     void visit(ContinueASTNode& node) override;
     void visit(ParameterASTNode& node) override;
@@ -790,19 +914,36 @@ private:
 
 class Parser {
 public:
-    Parser(std::vector<Token> tokens, std::string_view source);
+    Parser(
+        std::vector<Token> tokens,
+        std::string_view source,
+        std::string filePath = "<source>"
+    );
+
+    Parser(const Parser&) = delete;
+    Parser& operator=(const Parser&) = delete;
 
     std::unique_ptr<ProgramASTNode> parse();
 
     const std::vector<std::string>& getErrors() const noexcept;
     const std::vector<Diagnostic>& getDiagnostics() const noexcept;
+    const ParserDiag& getParserDiag() const noexcept;
 
 private:
     std::vector<Token> tokens;
     std::string_view source;
+    std::string filePath;
     std::size_t cursor = 0;
+    uint32_t pendingGreaterCount = 0;
+    uint32_t depth = 0;
+    bool speculativeParse = false;
+
+    static constexpr uint32_t kMaxDepth = 200;
+    static constexpr uint32_t kMaxChain = 1000;
+    static constexpr std::size_t kMaxErrors = 200u;
 
     DiagnosticEngine diagnosticEngine;
+    ParserDiag parserDiag;
     std::vector<std::string> errors;
     std::vector<Diagnostic> diagnostics;
 
@@ -829,15 +970,11 @@ private:
                type == TokenType::COMMA ||
                type == TokenType::MUT ||
                type == TokenType::MULTIPLY ||
-               type == TokenType::LBRACKET ||
-               type == TokenType::RBRACKET ||
-               type == TokenType::SEMICOLON ||
                type == TokenType::NUMBER ||
                type == TokenType::HEX_LITERAL ||
                type == TokenType::BINARY_LITERAL ||
                type == TokenType::FN ||
-               type == TokenType::LPAREN ||
-               type == TokenType::RPAREN ||
+               type == TokenType::DO ||
                type == TokenType::ARROW ||
                type == TokenType::SCOPE_RESOLUTION ||
                type == TokenType::LESS ||
@@ -897,11 +1034,28 @@ private:
     bool consumeGenericClose();
     bool canStartGenericArgs() const noexcept;
 
-    void consumeClosingParenthesis(const char* contextMessage = nullptr);
-    void consumeOpeningParenthesis();
+    void consumeClosingParenthesis(const char* contextMessage = nullptr, int diagId = 1);
+    void consumeOpeningParenthesis(int diagId = 4);
 
-    void addError(uint32_t line, const std::string& message);
+    std::size_t diagnosticSnapshotSize() const noexcept;
+    void rollbackDiagnostics(
+        std::size_t savedErrors,
+        std::size_t savedDiagnostics,
+        std::size_t savedParserDiag
+    );
+
+    void addError(uint32_t line, const std::string& message, const Token* nearToken = nullptr, int diagId = 0);
+    void addErrorWithSecondary(
+        uint32_t line,
+        const std::string& message,
+        const Token* nearToken,
+        uint32_t secondaryLine,
+        uint32_t secondaryColumn,
+        const std::string& secondaryMessage,
+        int diagId = 0
+    );
     void addDiagnostic(int id, uint32_t line, uint32_t column, uint32_t offset);
+    void reportMissingBrace(const Token& anchorTok, const Token& prevTok, const char* message, Span& outSpan);
 
     void synchronize() noexcept;
     void skipUntil(TokenType stop) noexcept;
@@ -933,6 +1087,8 @@ private:
     std::unique_ptr<ASTNode> parseStatement();
     std::unique_ptr<ASTNode> parseModuleDecl();
     std::unique_ptr<ASTNode> parseImportDecl();
+    std::unique_ptr<ASTNode> parseTypeAlias();
+    std::vector<StructFieldDecl> parseRecordFields(const char* missingCloseMsg);
     std::unique_ptr<ASTNode> parseStructDecl();
     std::unique_ptr<ASTNode> parseUnionDecl();
     std::unique_ptr<ASTNode> parseEnumDecl();
@@ -942,11 +1098,12 @@ private:
     std::unique_ptr<ASTNode> parseIfStatement();
     std::unique_ptr<ASTNode> parsePrintStatement();
     std::unique_ptr<ASTNode> parseIdentifierStatement();
-    std::unique_ptr<FunctionASTNode> parseFunction(bool isMethod = false);
+    std::unique_ptr<FunctionASTNode> parseFunction(bool isMethod = false, bool allowForwardDecl = false);
     std::unique_ptr<ASTNode> parseVariableDeclaration(bool isConst = false, bool isStatic = false);
     std::unique_ptr<ASTNode> parseReturn();
     std::unique_ptr<ASTNode> parseWhile();
     std::unique_ptr<ASTNode> parseFor();
+    std::unique_ptr<ASTNode> parseLoop();
     std::unique_ptr<ASTNode> parseBreak();
     std::unique_ptr<ASTNode> parseContinue();
 };

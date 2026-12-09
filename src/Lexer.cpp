@@ -1,3 +1,4 @@
+
 #include "Lexer.h"
 
 #include <algorithm>
@@ -11,6 +12,10 @@ constexpr std::size_t kMaxSourceSize = 64u * 1024u * 1024u; // 64 MiB
 constexpr std::size_t kMaxReserve = 1u << 20; // 1M tokens
 constexpr std::size_t kMaxDiagnostics = 200u;
 
+constexpr bool isOctalDigit(char c) noexcept {
+    return c >= '0' && c <= '7';
+}
+
 constexpr Token makeToken(
     TokenType type,
     uint32_t startOffset,
@@ -23,7 +28,8 @@ constexpr Token makeToken(
 
 } // namespace
 
-Lexer::Lexer(std::string_view src) noexcept : source(src) {}
+Lexer::Lexer(std::string_view src, std::string_view filePath) noexcept
+    : source(src), filePath_(filePath) {}
 
 char Lexer::advance() noexcept {
     if (isAtEnd()) {
@@ -33,7 +39,7 @@ char Lexer::advance() noexcept {
     if (c == '\n') {
         ++line;
         column = 1;
-    } else {
+    } else if ((static_cast<unsigned char>(c) & 0xC0) != 0x80) {
         ++column;
     }
     return c;
@@ -144,7 +150,8 @@ bool Lexer::warnIfInvisibleCodepoint(std::size_t at, const char* contextMessage)
             static_cast<uint32_t>(at),
             line,
             column,
-            LexSeverity::Warning
+            LexSeverity::Warning,
+            static_cast<uint32_t>(n)
         );
         advanceBy(n);
         return true;
@@ -222,8 +229,12 @@ void Lexer::skipWhitespaceAndComments() {
                         "Bidirectional control character in comment",
                         static_cast<uint32_t>(cursor),
                         line,
-                        column
+                        column,
+                        LexSeverity::Error,
+                        3u
                     );
+                    advanceBy(3u);
+                    continue;
                 }
                 advance();
             }
@@ -252,13 +263,37 @@ void Lexer::skipWhitespaceAndComments() {
                         "Bidirectional control character in comment",
                         static_cast<uint32_t>(cursor),
                         line,
-                        column
+                        column,
+                        LexSeverity::Error,
+                        3u
                     );
+                    advanceBy(3u);
+                    continue;
                 }
                 advance();
             }
             if (depth > 0) {
-                reportError("Unterminated block comment", cOff, cLine, cCol);
+                const std::size_t startIdx = static_cast<std::size_t>(cOff);
+                std::size_t endIdx = std::min<std::size_t>(source.size(), startIdx + 48u);
+                const std::size_t nlPos = source.find('\n', startIdx);
+                if (nlPos != std::string_view::npos && nlPos < endIdx) {
+                    endIdx = nlPos;
+                }
+                std::string snippet(source.substr(startIdx, endIdx - startIdx));
+                while (!snippet.empty() && (snippet.back() == ' ' || snippet.back() == '\r')) {
+                    snippet.pop_back();
+                }
+                reportError(
+                    "Unterminated block comment",
+                    cOff,
+                    cLine,
+                    cCol,
+                    LexSeverity::Error,
+                    2u,
+                    "close block comment with '*/'",
+                    snippet,
+                    snippet + " */"
+                );
             }
         } else {
             break;
@@ -271,29 +306,82 @@ void Lexer::reportError(
     uint32_t errOffset,
     uint32_t errLine,
     uint32_t errColumn,
-    LexSeverity severity
+    LexSeverity severity,
+    uint32_t length,
+    std::string suggestion,
+    std::string beforePreview,
+    std::string afterPreview
 ) {
+    const uint32_t safeLen = length > 0 ? length : 1u;
+
     if (diagnostics_.size() > kMaxDiagnostics) {
         return;
     }
     if (diagnostics_.size() == kMaxDiagnostics) {
         diagnostics_.push_back(LexDiagnostic{
             "Too many errors; further diagnostics suppressed",
+            {},
+            {},
+            {},
             errOffset,
             errLine,
             errColumn,
-            LexSeverity::Error
+            1u,
+            LexSeverity::Error,
+            false
         });
         return;
     }
+
+    const bool hasPrev = !beforePreview.empty() || !afterPreview.empty();
+
     diagnostics_.push_back(LexDiagnostic{
-        std::move(message),
+        message,
+        suggestion,
+        beforePreview,
+        afterPreview,
         errOffset,
         errLine,
         errColumn,
-        severity
+        safeLen,
+        severity,
+        hasPrev
     });
+
+    const diag::DiagSeverity diagSev = (severity == LexSeverity::Warning)
+        ? diag::DiagSeverity::Warning
+        : diag::DiagSeverity::Error;
+
+    std::string_view lexemeView;
+    if (static_cast<std::size_t>(errOffset) < source.size()) {
+        const std::size_t maxAvail = source.size() - static_cast<std::size_t>(errOffset);
+        const std::size_t viewLen = std::min<std::size_t>(safeLen, maxAvail);
+        lexemeView = source.substr(static_cast<std::size_t>(errOffset), viewLen);
+    }
+
+    diag::SourceSpan span{
+        filePath_.empty() ? std::string("<source>") : filePath_,
+        diag::LexerDiag::extractLine(source, static_cast<std::size_t>(errLine)),
+        static_cast<std::size_t>(errLine),
+        static_cast<std::size_t>(errColumn),
+        static_cast<std::size_t>(safeLen)
+    };
+
+    const diag::RefinedDiagnostic refined = diag::LexerDiag::refine(message, diagSev, lexemeView);
+    diag::LexerDiag::emitFromLexer(
+        span,
+        message,
+        diagSev,
+        refined.code,
+        refined.note,
+        refined.help,
+        lexemeView,
+        !suggestion.empty() ? std::string_view(suggestion) : std::string_view(refined.suggestion),
+        hasPrev ? std::string_view(beforePreview) : std::string_view(refined.before_preview),
+        hasPrev ? std::string_view(afterPreview) : std::string_view(refined.after_preview)
+    );
 }
+
 Token Lexer::scanNumber() {
     const uint32_t startOffset = static_cast<uint32_t>(cursor);
     const uint32_t startLine = line;
@@ -344,6 +432,13 @@ Token Lexer::scanNumber() {
         if (!consumeRadixDigits([](char ch) noexcept { return isBinaryDigit(ch); })) {
             invalid = true;
         }
+    } else if (peek() == '0' && (peek(1) == 'o' || peek(1) == 'O')) {
+        kind = TokenType::NUMBER;
+        advance(); // '0'
+        advance(); // 'o' or 'O'
+        if (!consumeRadixDigits([](char ch) noexcept { return isOctalDigit(ch); })) {
+            invalid = true;
+        }
     } else {
         consumeRadixDigits([](char ch) noexcept { return isAsciiDigit(ch); });
 
@@ -367,7 +462,6 @@ Token Lexer::scanNumber() {
         }
     }
 
-    // Consume trailing malformed characters, while leaving a standalone '.' (e.g. 123.method) for DOT token.
     while (!isAtEnd()) {
         const char c = peek();
         const unsigned char uc = static_cast<unsigned char>(c);
@@ -391,7 +485,7 @@ Token Lexer::scanNumber() {
         const char* message = underscoreError
             ? "Invalid underscore placement in numeric literal"
             : "Invalid numeric literal";
-        reportError(message, startOffset, startLine, startColumn);
+        reportError(message, startOffset, startLine, startColumn, LexSeverity::Error, length);
         return makeToken(TokenType::INVALID_NUMBER, startOffset, length, startLine, startColumn);
     }
 
@@ -414,7 +508,11 @@ Token Lexer::scanString() {
             const uint32_t eCol = column;
             advance(); // '\\'
             if (!scanEscapeBody()) {
-                reportError("Invalid escape sequence", eOff, eLine, eCol);
+                const uint32_t escLen = std::max<uint32_t>(
+                    1u,
+                    static_cast<uint32_t>(cursor) - eOff
+                );
+                reportError("Invalid escape sequence", eOff, eLine, eCol, LexSeverity::Error, escLen);
                 invalidEscape = true;
             }
         } else {
@@ -423,8 +521,12 @@ Token Lexer::scanString() {
                     "Bidirectional control character in string literal",
                     static_cast<uint32_t>(cursor),
                     line,
-                    column
+                    column,
+                    LexSeverity::Error,
+                    3u
                 );
+                advanceBy(3u);
+                continue;
             }
             if (warnIfInvisibleCodepoint(cursor, "Invisible Unicode character in string literal")) {
                 continue;
@@ -432,10 +534,45 @@ Token Lexer::scanString() {
             advance();
         }
     }
-
+    
     if (isAtEnd() || peek() == '\n' || peek() == '\r') {
+        const bool hitEof = isAtEnd();
         const uint32_t length = static_cast<uint32_t>(cursor) - startOffset;
-        reportError("Unterminated string literal", startOffset, startLine, startColumn);
+        const char* errMsg = hitEof
+            ? "Unterminated string literal (EOF)"
+            : "Unterminated string literal (EOL)";
+        const std::string_view rawSlice = source.substr(
+            static_cast<std::size_t>(startOffset),
+            static_cast<std::size_t>(length)
+        );
+        std::string beforeStr(rawSlice);
+        std::string afterStr = beforeStr;
+        const bool endsWithSemi = (!afterStr.empty() && afterStr.back() == ';');
+        if (endsWithSemi) {
+            afterStr.pop_back();
+        }
+        std::size_t trailingSlashes = 0u;
+        for (std::size_t i = afterStr.size(); i > 0 && afterStr[i - 1] == '\\'; --i) {
+            ++trailingSlashes;
+        }
+        if ((trailingSlashes % 2u) == 1u) {
+            afterStr.pop_back();
+        }
+        afterStr.push_back('"');
+        if (endsWithSemi) {
+            afterStr.push_back(';');
+        }
+        reportError(
+            errMsg,
+            startOffset,
+            startLine,
+            startColumn,
+            LexSeverity::Error,
+            length,
+            "close string literal with '\"'",
+            beforeStr,
+            afterStr
+        );
         return makeToken(TokenType::UNTERMINATED_STRING, startOffset, length, startLine, startColumn);
     }
 
@@ -456,38 +593,70 @@ Token Lexer::scanChar() {
 
     if (isAtEnd() || peek() == '\n' || peek() == '\r') {
         const uint32_t length = static_cast<uint32_t>(cursor) - startOffset;
-        reportError("Unterminated character literal", startOffset, startLine, startColumn);
+        const std::string beforeStr(source.substr(startOffset, length));
+        reportError(
+            "Unterminated character literal",
+            startOffset,
+            startLine,
+            startColumn,
+            LexSeverity::Error,
+            length,
+            "close character literal with '\''",
+            beforeStr,
+            beforeStr + "'"
+        );
         return makeToken(TokenType::UNTERMINATED_CHAR, startOffset, length, startLine, startColumn);
     }
 
     if (peek() == '\'') {
         advance(); // consume closing '\''
         const uint32_t length = static_cast<uint32_t>(cursor) - startOffset;
-        reportError("Empty character literal", startOffset, startLine, startColumn);
+        reportError("Empty character literal", startOffset, startLine, startColumn, LexSeverity::Error, length);
         return makeToken(TokenType::INVALID_CHAR, startOffset, length, startLine, startColumn);
     }
 
     bool invalid = false;
+    bool alreadyReported = false;
 
     if (isBidiControl(cursor)) {
         reportError(
             "Bidirectional control character in character literal",
             static_cast<uint32_t>(cursor),
             line,
-            column
+            column,
+            LexSeverity::Error,
+            3u
         );
+        advanceBy(3u);
         invalid = true;
-    }
-
-    if (peek() == '\\') {
+        alreadyReported = true;
+    } else if (peek() == '\\') {
+        const uint32_t eOff = static_cast<uint32_t>(cursor);
+        const uint32_t eLine = line;
+        const uint32_t eCol = column;
         advance(); // '\\'
         if (!scanEscapeBody()) {
+            const uint32_t escLen = std::max<uint32_t>(
+                1u,
+                static_cast<uint32_t>(cursor) - eOff
+            );
+            reportError("Invalid escape sequence", eOff, eLine, eCol, LexSeverity::Error, escLen);
             invalid = true;
+            alreadyReported = true;
         }
     } else if (static_cast<unsigned char>(peek()) >= 0x80) {
         const std::size_t n = validUtf8Length(cursor);
         if (n == 0) {
+            reportError(
+                "Invalid UTF-8 byte sequence in character literal",
+                static_cast<uint32_t>(cursor),
+                line,
+                column,
+                LexSeverity::Error,
+                1u
+            );
             invalid = true;
+            alreadyReported = true;
             advance();
         } else {
             if (!warnIfInvisibleCodepoint(cursor, "Invisible Unicode character in character literal")) {
@@ -500,12 +669,20 @@ Token Lexer::scanChar() {
 
     while (!isAtEnd() && peek() != '\'' && peek() != '\n' && peek() != '\r') {
         if (isBidiControl(cursor)) {
-            reportError(
-                "Bidirectional control character in character literal",
-                static_cast<uint32_t>(cursor),
-                line,
-                column
-            );
+            if (!alreadyReported) {
+                reportError(
+                    "Bidirectional control character in character literal",
+                    static_cast<uint32_t>(cursor),
+                    line,
+                    column,
+                    LexSeverity::Error,
+                    3u
+                );
+                alreadyReported = true;
+            }
+            advanceBy(3u);
+            invalid = true;
+            continue;
         }
         invalid = true;
         advance();
@@ -513,7 +690,18 @@ Token Lexer::scanChar() {
 
     if (isAtEnd() || peek() == '\n' || peek() == '\r') {
         const uint32_t length = static_cast<uint32_t>(cursor) - startOffset;
-        reportError("Unterminated character literal", startOffset, startLine, startColumn);
+        const std::string beforeStr(source.substr(startOffset, length));
+        reportError(
+            "Unterminated character literal",
+            startOffset,
+            startLine,
+            startColumn,
+            LexSeverity::Error,
+            length,
+            "close character literal with '\''",
+            beforeStr,
+            beforeStr + "'"
+        );
         return makeToken(TokenType::UNTERMINATED_CHAR, startOffset, length, startLine, startColumn);
     }
 
@@ -521,13 +709,14 @@ Token Lexer::scanChar() {
     const uint32_t length = static_cast<uint32_t>(cursor) - startOffset;
 
     if (invalid) {
-        reportError("Invalid character literal", startOffset, startLine, startColumn);
+        if (!alreadyReported) {
+            reportError("Invalid character literal", startOffset, startLine, startColumn, LexSeverity::Error, length);
+        }
         return makeToken(TokenType::INVALID_CHAR, startOffset, length, startLine, startColumn);
     }
 
     return makeToken(TokenType::CHAR_LITERAL, startOffset, length, startLine, startColumn);
 }
-
 Token Lexer::scanIdentifierOrKeyword() {
     const uint32_t startOffset = static_cast<uint32_t>(cursor);
     const uint32_t startLine = line;
@@ -545,7 +734,9 @@ Token Lexer::scanIdentifierOrKeyword() {
                     "Invalid UTF-8 byte sequence in identifier",
                     static_cast<uint32_t>(cursor),
                     line,
-                    column
+                    column,
+                    LexSeverity::Error,
+                    1u
                 );
                 advance();
                 bad = true;
@@ -556,7 +747,9 @@ Token Lexer::scanIdentifierOrKeyword() {
                     "Invisible or whitespace Unicode character in identifier",
                     static_cast<uint32_t>(cursor),
                     line,
-                    column
+                    column,
+                    LexSeverity::Error,
+                    static_cast<uint32_t>(n)
                 );
                 advanceBy(n);
                 bad = true;
@@ -586,7 +779,7 @@ Token Lexer::scanInvalidUtf8Sequence(
         advance();
     }
     const uint32_t length = static_cast<uint32_t>(cursor) - startOffset;
-    reportError("Invalid UTF-8 byte sequence", startOffset, startLine, startColumn);
+    reportError("Invalid UTF-8 byte sequence", startOffset, startLine, startColumn, LexSeverity::Error, length);
     return makeToken(TokenType::INVALID_CHAR, startOffset, length, startLine, startColumn);
 }
 
@@ -657,6 +850,7 @@ TokenType Lexer::resolveKeyword(std::string_view lexeme) noexcept {
     }
     return TokenType::IDENTIFIER;
 }
+
 std::vector<Token> Lexer::tokenize() {
     cursor = 0;
     line = 1;
@@ -664,7 +858,7 @@ std::vector<Token> Lexer::tokenize() {
     diagnostics_.clear();
 
     if (source.size() > kMaxSourceSize) {
-        reportError("Source input exceeds maximum supported size", 0u, 1u, 1u);
+        reportError("Source input exceeds maximum supported size", 0u, 1u, 1u, LexSeverity::Error, 1u);
         return {makeToken(TokenType::END_OF_FILE, 0u, 0u, 1u, 1u)};
     }
 
@@ -673,7 +867,7 @@ std::vector<Token> Lexer::tokenize() {
         static_cast<unsigned char>(source[1]) == 0xBB &&
         static_cast<unsigned char>(source[2]) == 0xBF) {
         cursor = 3;
-        column = 4;
+        column = 1;
     }
 
     std::vector<Token> tokens;
@@ -727,10 +921,7 @@ std::vector<Token> Lexer::tokenize() {
         advance();
 
         switch (c) {
-            case '+':
-                emit(match('=') ? TokenType::PLUS_EQUAL : TokenType::PLUS,
-                     static_cast<uint32_t>(cursor - startOffset));
-                break;
+           
             case '-':
                 if (match('>')) {
                     emit(TokenType::ARROW, 2u);
@@ -740,18 +931,40 @@ std::vector<Token> Lexer::tokenize() {
                     emit(TokenType::MINUS, 1u);
                 }
                 break;
-            case '*':
-                emit(match('=') ? TokenType::MULTIPLY_EQUAL : TokenType::MULTIPLY,
-                     static_cast<uint32_t>(cursor - startOffset));
-                break;
-            case '/':
-                emit(match('=') ? TokenType::DIVIDE_EQUAL : TokenType::DIVIDE,
-                     static_cast<uint32_t>(cursor - startOffset));
-                break;
-            case '%':
-                emit(match('=') ? TokenType::MODULO_EQUAL : TokenType::MODULO,
-                     static_cast<uint32_t>(cursor - startOffset));
-                break;
+            case '+':
+    if (match('=')) {
+        emit(TokenType::PLUS_EQUAL, 2u);
+    } else {
+        emit(TokenType::PLUS, 1u);
+    }
+    break;
+
+case '*':
+    if (match('=')) {
+        emit(TokenType::MULTIPLY_EQUAL, 2u);
+    } else {
+        emit(TokenType::MULTIPLY, 1u);
+    }
+    break;
+
+case '/':
+    if (match('=')) {
+        emit(TokenType::DIVIDE_EQUAL, 2u);
+    } else {
+        emit(TokenType::DIVIDE, 1u);
+    }
+    break;
+
+case '%':
+    if (match('=')) {
+        emit(TokenType::MODULO_EQUAL, 2u);
+    } else {
+        emit(TokenType::MODULO, 1u);
+    }
+    break;
+
+
+
             case '=':
                 if (match('=')) {
                     emit(TokenType::EQUAL_EQUAL, 2u);
@@ -762,16 +975,20 @@ std::vector<Token> Lexer::tokenize() {
                 }
                 break;
             case '!':
-            if (match('=')){
-                emit (TokenType::NOT_EQUAL, 2u);
-            } else {
-                emit( TokenType::BANG, 1u);
-            }
-break;
                 if (match('=')) {
                     emit(TokenType::NOT_EQUAL, 2u);
                 } else {
-                    reportError("Unexpected character '!' (use 'not' for logical negation)", startOffset, startLine, startColumn);
+                    reportError(
+                        "unexpected character '!'",
+                        startOffset,
+                        startLine,
+                        startColumn,
+                        LexSeverity::Error,
+                        1u,
+                        "replace '!' with 'not' or '!='",
+                        "!",
+                        "not"
+                    );
                     emit(TokenType::INVALID_CHAR, 1u);
                 }
                 break;
@@ -852,10 +1069,26 @@ break;
             case ';':
                 emit(TokenType::SEMICOLON, 1u);
                 break;
-            default:
-                reportError("Unexpected character in source", startOffset, startLine, startColumn);
-                emit(TokenType::INVALID_CHAR, 1u);
+            default: {
+                while (!isAtEnd() && peek() == c) {
+                    advance();
+                }
+                const uint32_t runLen = static_cast<uint32_t>(cursor) - startOffset;
+                const std::string runStr(runLen, c);
+                reportError(
+                    "Unexpected character in source",
+                    startOffset,
+                    startLine,
+                    startColumn,
+                    LexSeverity::Error,
+                    runLen,
+                    "remove unexpected '" + runStr + "'",
+                    runStr,
+                    ""
+                );
+                emit(TokenType::INVALID_CHAR, runLen);
                 break;
+            }
         }
     }
 
@@ -893,7 +1126,6 @@ const char* tokenTypeName(TokenType type) noexcept {
         case TokenType::OR: return "OR";
         case TokenType::NOT: return "NOT";
         case TokenType::BANG: return "BANG";
-
         case TokenType::AS: return "AS";
         case TokenType::SIZEOF: return "SIZEOF";
         case TokenType::TRUE: return "TRUE";
@@ -975,4 +1207,3 @@ const char* tokenTypeName(TokenType type) noexcept {
 }
 
 } // namespace stobx
-

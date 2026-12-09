@@ -1,3 +1,4 @@
+
 #include "CodeGen.h"
 
 #include <llvm/IR/Constants.h>
@@ -20,39 +21,6 @@
 using namespace stobx;
 
 namespace {
-
-std::string currentModulePrefix;
-std::unordered_map<std::string, std::string> importedAliases;
-std::unordered_set<std::string> importedSymbols;
-
-std::string applyModulePrefix(const std::string& name) {
-    if (name.empty() || currentModulePrefix.empty()) {
-        return name;
-    }
-    const std::string prefixWithSep = currentModulePrefix + "__";
-    if (name.rfind(prefixWithSep, 0) == 0) {
-        return name;
-    }
-    return prefixWithSep + name;
-}
-
-std::string getFunctionSymbolName(const std::string& name) {
-    if (name == "main") {
-        return "main";
-    }
-    return applyModulePrefix(name);
-}
-
-std::string resolveImportedOrPrefixedName(const std::string& name) {
-    const auto aliasIt = importedAliases.find(name);
-    if (aliasIt != importedAliases.end()) {
-        return aliasIt->second;
-    }
-    if (!currentModulePrefix.empty()) {
-        return applyModulePrefix(name);
-    }
-    return name;
-}
 
 bool hasLiveReturnInstruction(llvm::Function* fn) {
     if (!fn) {
@@ -133,12 +101,113 @@ bool allReachablePathsReturn(llvm::Function* fn) {
     return sawReturnPath;
 }
 
+bool isZeroConstantValue(llvm::Value* v) noexcept {
+    if (!v) {
+        return false;
+    }
+    if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+        return ci->isZero();
+    }
+    if (const auto* cf = llvm::dyn_cast<llvm::ConstantFP>(v)) {
+        return cf->isZero();
+    }
+    return false;
+}
+
 } // namespace
 
 CodeGen::CodeGen() {
     context = std::make_unique<llvm::LLVMContext>();
     module = std::make_unique<llvm::Module>("StobxModule", *context);
     builder = std::make_unique<llvm::IRBuilder<>>(*context);
+}
+
+void CodeGen::setSourceContext(std::string filePath, std::string sourceText) {
+    diagFilePath_ = filePath.empty() ? std::string("<input>") : std::move(filePath);
+    diagSourceText_ = std::move(sourceText);
+}
+
+const std::vector<CodeGenDiagnostic>& CodeGen::diagnostics() const noexcept {
+    return diagnostics_;
+}
+
+std::string CodeGen::formatDiagnostics(bool useColor, bool includePoison) const {
+    return CodeGenDiag::formatAll(diagnostics_, useColor, includePoison);
+}
+
+std::string CodeGen::formatDiagnosticsJson() const {
+    return CodeGenDiag::toJson(diagnostics_);
+}
+
+uint32_t CodeGen::nodeLine(const ASTNode* node) const noexcept {
+    return (node && node->span.start.line > 0) ? node->span.start.line : 1u;
+}
+
+uint32_t CodeGen::nodeCol(const ASTNode* node) const noexcept {
+    return (node && node->span.start.column > 0) ? node->span.start.column : 1u;
+}
+
+std::vector<std::string> CodeGen::collectVisibleVariableNames() const {
+    std::vector<std::string> names;
+    std::unordered_set<std::string> seen;
+    for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
+        for (const auto& kv : *it) {
+            if (seen.insert(kv.first).second) {
+                names.push_back(kv.first);
+            }
+        }
+    }
+    return names;
+}
+
+std::vector<std::string> CodeGen::collectKnownFunctionNames() const {
+    std::vector<std::string> names;
+    names.reserve(functionTable.size() + importedSymbols.size());
+    std::unordered_set<std::string> seen;
+    for (const auto& kv : functionTable) {
+        if (seen.insert(kv.first).second) {
+            names.push_back(kv.first);
+        }
+    }
+    for (const auto& sym : importedSymbols) {
+        if (seen.insert(sym).second) {
+            names.push_back(sym);
+        }
+    }
+    return names;
+}
+
+void CodeGen::recordDiag(CodeGenDiagnostic diag) {
+    diagnostics_.push_back(std::move(diag));
+}
+
+std::string CodeGen::applyModulePrefix(const std::string& name) const {
+    if (name.empty() || currentModulePrefix.empty()) {
+        return name;
+    }
+    const std::string prefixWithSep = currentModulePrefix + "__";
+    if (name.rfind(prefixWithSep, 0) == 0) {
+        return name;
+    }
+    return prefixWithSep + name;
+}
+
+std::string CodeGen::getFunctionSymbolName(const std::string& name) const {
+    if (name == "main") {
+        return "main";
+    }
+    return applyModulePrefix(name);
+}
+
+std::string CodeGen::resolveImportedOrPrefixedName(const std::string& name) const {
+    const auto aliasIt = importedAliases.find(name);
+    if (aliasIt != importedAliases.end()) {
+        return aliasIt->second;
+    }
+    if (!currentModulePrefix.empty()) {
+        return applyModulePrefix(name);
+    }
+    return name;
 }
 
 void CodeGen::initPrintHelpers() {
@@ -300,7 +369,7 @@ std::string CodeGen::inferPointeeTypeName(const std::string& typeName) {
     return "i64";
 }
 
-std::string CodeGen::resolveTypeName(const TypeSpec& spec, std::string_view fallback) {
+std::string CodeGen::resolveTypeName(const TypeSpec& spec, std::string_view fallback) const {
     std::string base = !spec.name.empty()
         ? spec.name
         : (!fallback.empty() ? std::string(fallback) : std::string("i64"));
@@ -364,7 +433,7 @@ std::string CodeGen::inferTypeNameFromLLVMType(
     return "i64";
 }
 
-llvm::Type* CodeGen::getTypeFromName(const std::string& typeName) {
+llvm::Type* CodeGen::getTypeFromName(const std::string& typeName, const ASTNode* origin) {
     if (isPointerTypeName(typeName)) {
         return builder->getPtrTy();
     }
@@ -417,14 +486,27 @@ llvm::Type* CodeGen::getTypeFromName(const std::string& typeName) {
         return prefixedStruct;
     }
 
-        if (enumTypes.find(typeName) != enumTypes.end() ||
+    if (enumTypes.find(typeName) != enumTypes.end() ||
         enumTypes.find(prefixedName) != enumTypes.end()) {
         return builder->getInt32Ty();
     }
 
+    recordDiag(CodeGenDiag::makeUnknownType(
+        diagFilePath_,
+        typeName,
+        {},
+        nodeLine(origin),
+        nodeCol(origin),
+        diagSourceText_
+    ));
     throw std::runtime_error("Unknown data type: " + typeName);
 }
-llvm::Type* CodeGen::getTypeFromSpec(const TypeSpec& spec, std::string_view fallback) {
+
+llvm::Type* CodeGen::getTypeFromSpec(
+    const TypeSpec& spec,
+    std::string_view fallback,
+    const ASTNode* origin
+) {
     if (spec.isFunctionType) {
         return builder->getPtrTy();
     }
@@ -432,7 +514,7 @@ llvm::Type* CodeGen::getTypeFromSpec(const TypeSpec& spec, std::string_view fall
         return builder->getPtrTy();
     }
     if (spec.elementType) {
-        llvm::Type* elemTy = getTypeFromSpec(*spec.elementType);
+        llvm::Type* elemTy = getTypeFromSpec(*spec.elementType, {}, origin);
         if (spec.hasArraySize) {
             return llvm::ArrayType::get(elemTy, spec.arraySize);
         }
@@ -441,7 +523,7 @@ llvm::Type* CodeGen::getTypeFromSpec(const TypeSpec& spec, std::string_view fall
     const std::string base = !spec.name.empty()
         ? spec.name
         : (!fallback.empty() ? std::string(fallback) : std::string("i64"));
-    return getTypeFromName(base);
+    return getTypeFromName(base, origin);
 }
 
 llvm::Function* CodeGen::getPrintfFunction() {
@@ -465,7 +547,9 @@ llvm::Function* CodeGen::getPrintfFunction() {
 llvm::Value* CodeGen::castValueToType(
     llvm::Value* value,
     const std::string& targetTypeName,
-    llvm::Type* targetType
+    llvm::Type* targetType,
+    const ASTNode* origin,
+    std::string_view exprText
 ) {
     if (!value || !targetType) {
         throw std::runtime_error("Invalid value or target type for cast");
@@ -514,6 +598,16 @@ llvm::Value* CodeGen::castValueToType(
         return builder->CreateFPToSI(value, targetType, "fptositmp");
     }
 
+    const std::string fromName = inferTypeNameFromLLVMType(srcType);
+    recordDiag(CodeGenDiag::makeIncompatibleCast(
+        diagFilePath_,
+        fromName,
+        targetTypeName,
+        exprText,
+        nodeLine(origin),
+        nodeCol(origin),
+        diagSourceText_
+    ));
     throw std::runtime_error("Incompatible type conversion");
 }
 
@@ -629,6 +723,14 @@ llvm::Value* CodeGen::getAddressOfExpression(
     if (auto* varNode = dynamic_cast<VariableASTNode*>(node)) {
         const VariableInfo* info = findVariable(varNode->name);
         if (!info || !info->allocation) {
+            recordDiag(CodeGenDiag::makeUndefinedVariable(
+                diagFilePath_,
+                varNode->name,
+                collectVisibleVariableNames(),
+                nodeLine(varNode),
+                nodeCol(varNode),
+                diagSourceText_
+            ));
             throw std::runtime_error("Unknown variable: " + varNode->name);
         }
         if (outTypeName) {
@@ -657,6 +759,14 @@ llvm::Value* CodeGen::getAddressOfExpression(
         if (auto* objVar = dynamic_cast<VariableASTNode*>(fieldNode->object.get())) {
             const VariableInfo* info = findVariable(objVar->name);
             if (!info || !info->allocation) {
+                recordDiag(CodeGenDiag::makeUndefinedVariable(
+                    diagFilePath_,
+                    objVar->name,
+                    collectVisibleVariableNames(),
+                    nodeLine(objVar),
+                    nodeCol(objVar),
+                    diagSourceText_
+                ));
                 throw std::runtime_error("Unknown struct variable: " + objVar->name);
             }
             llvm::Type* allocTy = info->allocation->getAllocatedType();
@@ -672,8 +782,7 @@ llvm::Value* CodeGen::getAddressOfExpression(
                     ? stripPointerPrefix(info->pointeeTypeName)
                     : stripPointerPrefix(info->typeName);
             }
-       
-                    } else if (auto* objUnary = dynamic_cast<UnaryASTNode*>(fieldNode->object.get());
+        } else if (auto* objUnary = dynamic_cast<UnaryASTNode*>(fieldNode->object.get());
                    objUnary && objUnary->op == "*") {
             std::string ptrTypeName;
             bool ptrIsString = false;
@@ -705,8 +814,6 @@ llvm::Value* CodeGen::getAddressOfExpression(
                     : (structTy ? structTy->getName().str() : std::string());
             }
         }
-
-
 
         if (!structTy && !structName.empty()) {
             const auto stIt = structTable.find(structName);
@@ -744,6 +851,20 @@ llvm::Value* CodeGen::getAddressOfExpression(
 
         const auto fIt = stIt->second.fieldIndices.find(fieldNode->field);
         if (fIt == stIt->second.fieldIndices.end()) {
+            std::vector<std::string> fieldNames;
+            fieldNames.reserve(stIt->second.fieldIndices.size());
+            for (const auto& fkv : stIt->second.fieldIndices) {
+                fieldNames.push_back(fkv.first);
+            }
+            recordDiag(CodeGenDiag::makeInvalidFieldAccess(
+                diagFilePath_,
+                lookupName,
+                fieldNode->field,
+                fieldNames,
+                nodeLine(fieldNode),
+                nodeCol(fieldNode),
+                diagSourceText_
+            ));
             throw std::runtime_error("Unknown field '" + fieldNode->field + "' in struct");
         }
 
@@ -789,6 +910,14 @@ llvm::Value* CodeGen::getAddressOfExpression(
         if (auto* targetVar = dynamic_cast<VariableASTNode*>(idxNode->target.get())) {
             const VariableInfo* info = findVariable(targetVar->name);
             if (!info || !info->allocation) {
+                recordDiag(CodeGenDiag::makeUndefinedVariable(
+                    diagFilePath_,
+                    targetVar->name,
+                    collectVisibleVariableNames(),
+                    nodeLine(targetVar),
+                    nodeCol(targetVar),
+                    diagSourceText_
+                ));
                 throw std::runtime_error("Unknown array variable: " + targetVar->name);
             }
             targetTypeName = info->typeName;
@@ -821,7 +950,7 @@ llvm::Value* CodeGen::getAddressOfExpression(
 
             if (allocatedTy->isPointerTy()) {
                 llvm::Value* ptrVal = builder->CreateLoad(allocatedTy, info->allocation, "ptrload");
-                llvm::Type* elemTy = getTypeFromName(targetPointeeTypeName);
+                llvm::Type* elemTy = getTypeFromName(targetPointeeTypeName, idxNode);
                 if (elemTy->isVoidTy()) {
                     elemTy = builder->getInt8Ty();
                     targetPointeeTypeName = "i8";
@@ -848,7 +977,7 @@ llvm::Value* CodeGen::getAddressOfExpression(
             const std::string elemTypeName = targetIsString
                 ? std::string("char")
                 : inferPointeeTypeName(targetTypeName);
-            llvm::Type* elemTy = getTypeFromName(elemTypeName);
+            llvm::Type* elemTy = getTypeFromName(elemTypeName, idxNode);
             if (elemTy->isVoidTy()) {
                 elemTy = builder->getInt8Ty();
             }
@@ -864,6 +993,7 @@ llvm::Value* CodeGen::getAddressOfExpression(
             return builder->CreateGEP(elemTy, targetVal, idxVal, "idx.ptr");
         }
     }
+
     if (auto* unNode = dynamic_cast<UnaryASTNode*>(node)) {
         if (unNode->op == "*") {
             std::string ptrTypeName;
@@ -949,6 +1079,14 @@ void CodeGen::visit(NumberASTNode& node) {
         node.value.find('.') != std::string::npos) {
         const double val = std::strtod(str, &endPtr);
         if (errno == ERANGE || endPtr == str || *endPtr != '\0') {
+            recordDiag(CodeGenDiag::makeInvalidLiteral(
+                diagFilePath_,
+                "floating-point",
+                node.value,
+                nodeLine(&node),
+                nodeCol(&node),
+                diagSourceText_
+            ));
             throw std::runtime_error("Invalid floating-point literal: " + node.value);
         }
         lastValue = llvm::ConstantFP::get(builder->getDoubleTy(), val);
@@ -976,6 +1114,14 @@ void CodeGen::visit(NumberASTNode& node) {
     const std::string cleanStr(sv);
     const unsigned long long val = std::strtoull(cleanStr.c_str(), &endPtr, base);
     if (errno == ERANGE || endPtr == cleanStr.c_str() || *endPtr != '\0') {
+        recordDiag(CodeGenDiag::makeInvalidLiteral(
+            diagFilePath_,
+            "integer",
+            node.value,
+            nodeLine(&node),
+            nodeCol(&node),
+            diagSourceText_
+        ));
         throw std::runtime_error("Invalid integer literal: " + node.value);
     }
     lastValue = builder->getInt64(static_cast<uint64_t>(val));
@@ -1037,6 +1183,14 @@ void CodeGen::visit(NullLiteralASTNode&) {
 void CodeGen::visit(VariableASTNode& node) {
     const VariableInfo* info = findVariable(node.name);
     if (!info || !info->allocation) {
+        recordDiag(CodeGenDiag::makeUndefinedVariable(
+            diagFilePath_,
+            node.name,
+            collectVisibleVariableNames(),
+            nodeLine(&node),
+            nodeCol(&node),
+            diagSourceText_
+        ));
         throw std::runtime_error("Unknown variable: " + node.name);
     }
     lastValue = builder->CreateLoad(
@@ -1094,7 +1248,7 @@ void CodeGen::visit(FieldAccessASTNode& node) {
     std::string fieldTypeName;
     bool fieldIsString = false;
     llvm::Value* fieldPtr = getAddressOfExpression(&node, &fieldTypeName, nullptr, &fieldIsString);
-    llvm::Type* fieldTy = getTypeFromName(fieldTypeName);
+    llvm::Type* fieldTy = getTypeFromName(fieldTypeName, &node);
     lastValue = builder->CreateLoad(fieldTy, fieldPtr, node.field);
     lastTypeName = fieldTypeName;
     lastIsString = fieldIsString || isStringTypeName(fieldTypeName);
@@ -1104,7 +1258,7 @@ void CodeGen::visit(IndexASTNode& node) {
     std::string elemTypeName;
     bool elemIsString = false;
     llvm::Value* elemPtr = getAddressOfExpression(&node, &elemTypeName, nullptr, &elemIsString);
-    llvm::Type* elemTy = getTypeFromName(elemTypeName);
+    llvm::Type* elemTy = getTypeFromName(elemTypeName, &node);
     lastValue = builder->CreateLoad(elemTy, elemPtr, "idx.val");
     lastTypeName = elemTypeName;
     lastIsString = elemIsString || isStringTypeName(elemTypeName);
@@ -1167,10 +1321,27 @@ void CodeGen::visit(FunctionCallASTNode& node) {
         }
     }
     if (!function) {
+        recordDiag(CodeGenDiag::makeUndefinedFunction(
+            diagFilePath_,
+            targetName,
+            collectKnownFunctionNames(),
+            nodeLine(&node),
+            nodeCol(&node),
+            diagSourceText_
+        ));
         throw std::runtime_error("Unknown function: " + targetName);
     }
 
     if (!function->isVarArg() && function->arg_size() != node.arguments.size()) {
+        recordDiag(CodeGenDiag::makeArgCountMismatch(
+            diagFilePath_,
+            targetName,
+            function->arg_size(),
+            node.arguments.size(),
+            nodeLine(&node),
+            nodeCol(&node),
+            diagSourceText_
+        ));
         throw std::runtime_error(
             "Incorrect number of arguments in function call: " + targetName
         );
@@ -1193,7 +1364,12 @@ void CodeGen::visit(FunctionCallASTNode& node) {
                     : inferTypeNameFromLLVMType(expectedType);
 
             if (argument->getType() != expectedType) {
-                argument = castValueToType(argument, expectedParamTypeName, expectedType);
+                argument = castValueToType(
+                    argument,
+                    expectedParamTypeName,
+                    expectedType,
+                    node.arguments[i].get()
+                );
             }
         }
         arguments.push_back(argument);
@@ -1245,7 +1421,7 @@ void CodeGen::visit(UnaryASTNode& node) {
                 }
             }
         }
-        llvm::Type* pointeeTy = getTypeFromName(pointeeTypeName);
+        llvm::Type* pointeeTy = getTypeFromName(pointeeTypeName, &node);
         if (pointeeTy->isVoidTy()) {
             pointeeTy = builder->getInt8Ty();
             pointeeTypeName = "i8";
@@ -1266,6 +1442,15 @@ void CodeGen::visit(UnaryASTNode& node) {
 
     if (node.op == "not") {
         if (!operand->getType()->isIntegerTy(1)) {
+            recordDiag(CodeGenDiag::makeUnsupportedOperator(
+                diagFilePath_,
+                node.op,
+                operandTypeName,
+                {},
+                nodeLine(&node),
+                nodeCol(&node),
+                diagSourceText_
+            ));
             throw std::runtime_error(
                 "'not' requires a comparison or logical expression"
             );
@@ -1278,6 +1463,15 @@ void CodeGen::visit(UnaryASTNode& node) {
 
     if (node.op == "~") {
         if (!operand->getType()->isIntegerTy()) {
+            recordDiag(CodeGenDiag::makeUnsupportedOperator(
+                diagFilePath_,
+                node.op,
+                operandTypeName,
+                {},
+                nodeLine(&node),
+                nodeCol(&node),
+                diagSourceText_
+            ));
             throw std::runtime_error("Bitwise '~' requires an integer operand");
         }
         lastValue = builder->CreateNot(operand, "bitnottmp");
@@ -1299,6 +1493,15 @@ void CodeGen::visit(UnaryASTNode& node) {
             lastIsString = false;
             return;
         }
+        recordDiag(CodeGenDiag::makeUnsupportedOperator(
+            diagFilePath_,
+            node.op,
+            operandTypeName,
+            {},
+            nodeLine(&node),
+            nodeCol(&node),
+            diagSourceText_
+        ));
         throw std::runtime_error("Unary '-' requires a numeric operand");
     }
 
@@ -1309,17 +1512,35 @@ void CodeGen::visit(UnaryASTNode& node) {
             lastIsString = false;
             return;
         }
+        recordDiag(CodeGenDiag::makeUnsupportedOperator(
+            diagFilePath_,
+            node.op,
+            operandTypeName,
+            {},
+            nodeLine(&node),
+            nodeCol(&node),
+            diagSourceText_
+        ));
         throw std::runtime_error("Unary '+' requires a numeric operand");
     }
 
+    recordDiag(CodeGenDiag::makeUnsupportedOperator(
+        diagFilePath_,
+        node.op,
+        operandTypeName,
+        {},
+        nodeLine(&node),
+        nodeCol(&node),
+        diagSourceText_
+    ));
     throw std::runtime_error("Unknown unary operator: " + node.op);
 }
 
 void CodeGen::visit(CastASTNode& node) {
     llvm::Value* val = generateExpression(node.expression.get());
     const std::string targetName = resolveTypeName(node.targetType, "i64");
-    llvm::Type* targetTy = getTypeFromSpec(node.targetType, "i64");
-    lastValue = castValueToType(val, targetName, targetTy);
+    llvm::Type* targetTy = getTypeFromSpec(node.targetType, "i64", &node);
+    lastValue = castValueToType(val, targetName, targetTy, &node);
     lastTypeName = targetName;
     lastIsString = isStringTypeName(targetName);
 }
@@ -1327,7 +1548,7 @@ void CodeGen::visit(CastASTNode& node) {
 void CodeGen::visit(SizeOfASTNode& node) {
     llvm::Type* targetTy = nullptr;
     if (node.isTypeTarget) {
-        targetTy = getTypeFromSpec(node.targetType, "i64");
+        targetTy = getTypeFromSpec(node.targetType, "i64", &node);
     } else if (node.targetExpr) {
         llvm::Value* v = generateExpression(node.targetExpr.get());
         targetTy = v->getType();
@@ -1358,8 +1579,8 @@ void CodeGen::visit(BinaryASTNode& node) {
                     ? builder->getDoubleTy()
                     : builder->getFloatTy();
             const std::string targetFPName = targetFP->isDoubleTy() ? "f64" : "f32";
-            leftVal = castValueToType(leftVal, targetFPName, targetFP);
-            rightVal = castValueToType(rightVal, targetFPName, targetFP);
+            leftVal = castValueToType(leftVal, targetFPName, targetFP, node.left.get());
+            rightVal = castValueToType(rightVal, targetFPName, targetFP, node.right.get());
         }
 
         lastIsString = false;
@@ -1379,6 +1600,16 @@ void CodeGen::visit(BinaryASTNode& node) {
             return;
         }
         if (node.op == "/") {
+            if (isZeroConstantValue(rightVal)) {
+                recordDiag(CodeGenDiag::makeDivideByZero(
+                    diagFilePath_,
+                    node.op,
+                    {},
+                    nodeLine(&node),
+                    nodeCol(&node),
+                    diagSourceText_
+                ));
+            }
             lastValue = builder->CreateFDiv(leftVal, rightVal, "fdivtmp");
             lastTypeName = leftVal->getType()->isDoubleTy() ? "f64" : "f32";
             return;
@@ -1414,6 +1645,15 @@ void CodeGen::visit(BinaryASTNode& node) {
             return;
         }
 
+        recordDiag(CodeGenDiag::makeUnsupportedOperator(
+            diagFilePath_,
+            node.op,
+            leftTypeName,
+            {},
+            nodeLine(&node),
+            nodeCol(&node),
+            diagSourceText_
+        ));
         throw std::runtime_error(
             "Unsupported operator for floating-point values: " + node.op
         );
@@ -1422,6 +1662,15 @@ void CodeGen::visit(BinaryASTNode& node) {
     lastIsString = false;
     if (node.op == "and") {
         if (!leftVal->getType()->isIntegerTy(1) || !rightVal->getType()->isIntegerTy(1)) {
+            recordDiag(CodeGenDiag::makeUnsupportedOperator(
+                diagFilePath_,
+                node.op,
+                leftTypeName,
+                {},
+                nodeLine(&node),
+                nodeCol(&node),
+                diagSourceText_
+            ));
             throw std::runtime_error(
                 "'and' requires comparison or logical expressions"
             );
@@ -1433,6 +1682,15 @@ void CodeGen::visit(BinaryASTNode& node) {
 
     if (node.op == "or") {
         if (!leftVal->getType()->isIntegerTy(1) || !rightVal->getType()->isIntegerTy(1)) {
+            recordDiag(CodeGenDiag::makeUnsupportedOperator(
+                diagFilePath_,
+                node.op,
+                leftTypeName,
+                {},
+                nodeLine(&node),
+                nodeCol(&node),
+                diagSourceText_
+            ));
             throw std::runtime_error(
                 "'or' requires comparison or logical expressions"
             );
@@ -1444,6 +1702,15 @@ void CodeGen::visit(BinaryASTNode& node) {
 
     if (node.op == "<<" || node.op == ">>") {
         if (!leftVal->getType()->isIntegerTy() || !rightVal->getType()->isIntegerTy()) {
+            recordDiag(CodeGenDiag::makeUnsupportedOperator(
+                diagFilePath_,
+                node.op,
+                leftTypeName,
+                {},
+                nodeLine(&node),
+                nodeCol(&node),
+                diagSourceText_
+            ));
             throw std::runtime_error("Shift operators require integer operands");
         }
 
@@ -1475,10 +1742,10 @@ void CodeGen::visit(BinaryASTNode& node) {
         const unsigned rightBits = rightVal->getType()->getIntegerBitWidth();
         if (leftBits >= rightBits) {
             promotedTypeName = leftTypeName;
-            rightVal = castValueToType(rightVal, leftTypeName, leftVal->getType());
+            rightVal = castValueToType(rightVal, leftTypeName, leftVal->getType(), node.right.get());
         } else {
             promotedTypeName = rightTypeName;
-            leftVal = castValueToType(leftVal, rightTypeName, rightVal->getType());
+            leftVal = castValueToType(leftVal, rightTypeName, rightVal->getType(), node.left.get());
         }
     } else if (isUnsignedIntTypeName(leftTypeName) != isUnsignedIntTypeName(rightTypeName)) {
         promotedTypeName = isUnsignedIntTypeName(leftTypeName) ? leftTypeName : rightTypeName;
@@ -1502,6 +1769,16 @@ void CodeGen::visit(BinaryASTNode& node) {
         return;
     }
     if (node.op == "/") {
+        if (isZeroConstantValue(rightVal)) {
+            recordDiag(CodeGenDiag::makeDivideByZero(
+                diagFilePath_,
+                node.op,
+                {},
+                nodeLine(&node),
+                nodeCol(&node),
+                diagSourceText_
+            ));
+        }
         lastValue = isUnsigned
             ? builder->CreateUDiv(leftVal, rightVal, "udivtmp")
             : builder->CreateSDiv(leftVal, rightVal, "sdivtmp");
@@ -1509,6 +1786,16 @@ void CodeGen::visit(BinaryASTNode& node) {
         return;
     }
     if (node.op == "%") {
+        if (isZeroConstantValue(rightVal)) {
+            recordDiag(CodeGenDiag::makeDivideByZero(
+                diagFilePath_,
+                node.op,
+                {},
+                nodeLine(&node),
+                nodeCol(&node),
+                diagSourceText_
+            ));
+        }
         lastValue = isUnsigned
             ? builder->CreateURem(leftVal, rightVal, "uremtmp")
             : builder->CreateSRem(leftVal, rightVal, "sremtmp");
@@ -1569,6 +1856,15 @@ void CodeGen::visit(BinaryASTNode& node) {
         return;
     }
 
+    recordDiag(CodeGenDiag::makeUnsupportedOperator(
+        diagFilePath_,
+        node.op,
+        promotedTypeName,
+        {},
+        nodeLine(&node),
+        nodeCol(&node),
+        diagSourceText_
+    ));
     throw std::runtime_error("Unknown binary operator: " + node.op);
 }
 void CodeGen::visit(PrintASTNode& node) {
@@ -1645,6 +1941,7 @@ void CodeGen::visit(PrintASTNode& node) {
         throw std::runtime_error("Unsupported type in print statement: " + exprTypeName);
     }
 }
+
 void CodeGen::visit(AssignmentASTNode& node) {
     std::string rhsTypeName;
     bool rhsIsString = false;
@@ -1659,28 +1956,65 @@ void CodeGen::visit(AssignmentASTNode& node) {
         if (auto* varTarget = dynamic_cast<VariableASTNode*>(node.target.get())) {
             VariableInfo* info = findVariable(varTarget->name);
             if (!info || !info->allocation) {
+                recordDiag(CodeGenDiag::makeUndefinedVariable(
+                    diagFilePath_,
+                    varTarget->name,
+                    collectVisibleVariableNames(),
+                    nodeLine(varTarget),
+                    nodeCol(varTarget),
+                    diagSourceText_
+                ));
                 throw std::runtime_error("Assignment to undeclared variable: " + varTarget->name);
             }
             if (info->isConst) {
+                recordDiag(CodeGenDiag::makeAssignToConst(
+                    diagFilePath_,
+                    varTarget->name,
+                    nodeLine(varTarget),
+                    nodeCol(varTarget),
+                    diagSourceText_
+                ));
                 throw std::runtime_error("Cannot assign to constant variable: " + varTarget->name);
             }
         } else if (auto* fieldTarget = dynamic_cast<FieldAccessASTNode*>(node.target.get())) {
             if (auto* objVar = dynamic_cast<VariableASTNode*>(fieldTarget->object.get())) {
                 VariableInfo* info = findVariable(objVar->name);
                 if (info && info->isConst) {
+                    recordDiag(CodeGenDiag::makeAssignToConst(
+                        diagFilePath_,
+                        objVar->name,
+                        nodeLine(objVar),
+                        nodeCol(objVar),
+                        diagSourceText_
+                    ));
                     throw std::runtime_error("Cannot assign to field of constant variable: " + objVar->name);
                 }
             }
         }
 
         targetPtr = getAddressOfExpression(node.target.get(), &targetTypeName, nullptr, &targetIsString);
-        targetElemType = getTypeFromName(targetTypeName);
+        targetElemType = getTypeFromName(targetTypeName, node.target.get());
     } else {
         VariableInfo* info = findVariable(node.name);
         if (!info || !info->allocation) {
+            recordDiag(CodeGenDiag::makeUndefinedVariable(
+                diagFilePath_,
+                node.name,
+                collectVisibleVariableNames(),
+                nodeLine(&node),
+                nodeCol(&node),
+                diagSourceText_
+            ));
             throw std::runtime_error("Assignment to undeclared variable: " + node.name);
         }
         if (info->isConst) {
+            recordDiag(CodeGenDiag::makeAssignToConst(
+                diagFilePath_,
+                node.name,
+                nodeLine(&node),
+                nodeCol(&node),
+                diagSourceText_
+            ));
             throw std::runtime_error("Cannot assign to constant variable: " + node.name);
         }
         targetPtr = info->allocation;
@@ -1690,7 +2024,7 @@ void CodeGen::visit(AssignmentASTNode& node) {
     }
 
     llvm::Value* convertedRhs = !targetTypeName.empty()
-        ? castValueToType(rhsVal, targetTypeName, targetElemType)
+        ? castValueToType(rhsVal, targetTypeName, targetElemType, node.value.get())
         : rhsVal;
 
     if (node.op == "=") {
@@ -1719,6 +2053,16 @@ void CodeGen::visit(AssignmentASTNode& node) {
             ? builder->CreateFMul(curVal, convertedRhs, "fmulassign")
             : builder->CreateMul(curVal, convertedRhs, "mulassign");
     } else if (node.op == "/=") {
+        if (isZeroConstantValue(convertedRhs)) {
+            recordDiag(CodeGenDiag::makeDivideByZero(
+                diagFilePath_,
+                node.op,
+                {},
+                nodeLine(&node),
+                nodeCol(&node),
+                diagSourceText_
+            ));
+        }
         if (isFloat) {
             updated = builder->CreateFDiv(curVal, convertedRhs, "fdivassign");
         } else {
@@ -1727,6 +2071,16 @@ void CodeGen::visit(AssignmentASTNode& node) {
                 : builder->CreateSDiv(curVal, convertedRhs, "sdivassign");
         }
     } else if (node.op == "%=") {
+        if (isZeroConstantValue(convertedRhs)) {
+            recordDiag(CodeGenDiag::makeDivideByZero(
+                diagFilePath_,
+                node.op,
+                {},
+                nodeLine(&node),
+                nodeCol(&node),
+                diagSourceText_
+            ));
+        }
         updated = isUnsigned
             ? builder->CreateURem(curVal, convertedRhs, "uremassign")
             : builder->CreateSRem(curVal, convertedRhs, "sremassign");
@@ -1797,7 +2151,7 @@ void CodeGen::visit(StructDeclASTNode& node) {
     for (unsigned i = 0; i < static_cast<unsigned>(node.fields.size()); ++i) {
         const auto& f = node.fields[i];
         const std::string fTypeName = resolveTypeName(f.type, "i64");
-        fieldTypes.push_back(getTypeFromSpec(f.type, "i64"));
+        fieldTypes.push_back(getTypeFromSpec(f.type, "i64", &node));
         info.fieldIndices[f.name] = i;
         info.fieldTypeNames.push_back(fTypeName);
     }
@@ -1823,7 +2177,7 @@ void CodeGen::visit(UnionDeclASTNode& node) {
     std::string bestTypeName = "i64";
 
     for (const auto& f : node.fields) {
-        llvm::Type* fTy = getTypeFromSpec(f.type, "i64");
+        llvm::Type* fTy = getTypeFromSpec(f.type, "i64", &node);
         const uint64_t sz = dl.getTypeAllocSize(fTy);
         const unsigned al = dl.getABITypeAlign(fTy).value();
         if (sz > maxSize || (sz == maxSize && al > maxAlign)) {
@@ -1855,8 +2209,8 @@ void CodeGen::visit(UnionDeclASTNode& node) {
 void CodeGen::visit(EnumDeclASTNode& node) {
     const std::string enumName = applyModulePrefix(node.name);
 
-enumTypes.insert(node.name);
-enumTypes.insert(enumName);
+    enumTypes.insert(node.name);
+    enumTypes.insert(enumName);
 
     for (std::size_t i = 0; i < node.variants.size(); ++i) {
         const std::string qualified = enumName + "__" + node.variants[i];
@@ -1886,9 +2240,9 @@ void CodeGen::visit(LiteralPatternASTNode& node) {
 
     if (scrTy != patVal->getType()) {
         if (scrTy->isIntegerTy() && patVal->getType()->isIntegerTy()) {
-            patVal = castValueToType(patVal, currentMatchScrutineeTypeName, scrTy);
+            patVal = castValueToType(patVal, currentMatchScrutineeTypeName, scrTy, node.literal.get());
         } else if (scrTy->isFloatingPointTy() && patVal->getType()->isFloatingPointTy()) {
-            patVal = castValueToType(patVal, currentMatchScrutineeTypeName, scrTy);
+            patVal = castValueToType(patVal, currentMatchScrutineeTypeName, scrTy, node.literal.get());
         } else if (scrTy->isPointerTy() && patVal->getType()->isPointerTy()) {
             patVal = builder->CreatePointerCast(patVal, scrTy, "pat.ptrcast");
         } else {
@@ -2004,7 +2358,12 @@ void CodeGen::visit(MatchASTNode& node) {
                 resultTypeName = lastTypeName;
                 resultIsString = lastIsString;
             }
-            llvm::Value* storedVal = castValueToType(lastValue, resultTypeName, resultSlot->getAllocatedType());
+            llvm::Value* storedVal = castValueToType(
+                lastValue,
+                resultTypeName,
+                resultSlot->getAllocatedType(),
+                arm.bodyExpr.get()
+            );
             builder->CreateStore(storedVal, resultSlot);
             hasAnyResult = true;
         }
@@ -2079,8 +2438,15 @@ void CodeGen::visit(MatchASTNode& node) {
     }
 }
 
-void CodeGen::visit(BreakASTNode&) {
+void CodeGen::visit(BreakASTNode& node) {
     if (breakTargets.empty()) {
+        recordDiag(CodeGenDiag::makeLoopControlOutsideLoop(
+            diagFilePath_,
+            "break",
+            nodeLine(&node),
+            nodeCol(&node),
+            diagSourceText_
+        ));
         throw std::runtime_error("'break' can only be used inside a loop");
     }
     llvm::Function* fn = builder->GetInsertBlock()->getParent();
@@ -2088,8 +2454,15 @@ void CodeGen::visit(BreakASTNode&) {
     createDeadContinuationBlock(fn, "after.break");
 }
 
-void CodeGen::visit(ContinueASTNode&) {
+void CodeGen::visit(ContinueASTNode& node) {
     if (continueTargets.empty()) {
+        recordDiag(CodeGenDiag::makeLoopControlOutsideLoop(
+            diagFilePath_,
+            "continue",
+            nodeLine(&node),
+            nodeCol(&node),
+            diagSourceText_
+        ));
         throw std::runtime_error("'continue' can only be used inside a loop");
     }
     llvm::Function* fn = builder->GetInsertBlock()->getParent();
@@ -2106,7 +2479,7 @@ void CodeGen::visit(VariableDeclarationASTNode& node) {
         node.typeSpec.isFunctionType;
 
     const std::string varTypeName = resolveTypeName(node.typeSpec, node.type);
-    llvm::Type* varType = getTypeFromSpec(node.typeSpec, node.type);
+    llvm::Type* varType = getTypeFromSpec(node.typeSpec, node.type, &node);
     const std::string effectiveVarName =
         (scopes.size() == 1 && !currentModulePrefix.empty())
             ? applyModulePrefix(node.name)
@@ -2126,11 +2499,19 @@ void CodeGen::visit(VariableDeclarationASTNode& node) {
         if (isStringTypeName(varTypeName) || (!hasExplicitType && rhsIsString)) {
             varIsString = true;
         }
-        value = castValueToType(value, varTypeName, varType);
+        value = castValueToType(value, varTypeName, varType, node.value.get());
         builder->CreateStore(value, alloca);
     }
 
     if (!declareInCurrentScope(node.name, VariableInfo{alloca, varTypeName, pointeeName, varIsString, node.isConst})) {
+        recordDiag(CodeGenDiag::makeDuplicateSymbol(
+            diagFilePath_,
+            "variable",
+            node.name,
+            nodeLine(&node),
+            nodeCol(&node),
+            diagSourceText_
+        ));
         throw std::runtime_error("Variable already declared: " + node.name);
     }
 }
@@ -2161,7 +2542,8 @@ void CodeGen::visit(ReturnASTNode& node) {
         returnValue = castValueToType(
             returnValue,
             targetRetName,
-            currentFunction->getReturnType()
+            currentFunction->getReturnType(),
+            node.value ? node.value.get() : &node
         );
     }
 
@@ -2171,11 +2553,19 @@ void CodeGen::visit(ReturnASTNode& node) {
 
 void CodeGen::predeclareFunction(const FunctionASTNode& fnNode, const std::string& effectiveName) {
     if (module->getFunction(effectiveName)) {
+        recordDiag(CodeGenDiag::makeDuplicateSymbol(
+            diagFilePath_,
+            "function",
+            effectiveName,
+            nodeLine(&fnNode),
+            nodeCol(&fnNode),
+            diagSourceText_
+        ));
         throw std::runtime_error("Function already declared: " + effectiveName);
     }
 
     const std::string retName = resolveTypeName(fnNode.returnTypeSpec, fnNode.returnType);
-    llvm::Type* returnType = getTypeFromSpec(fnNode.returnTypeSpec, fnNode.returnType);
+    llvm::Type* returnType = getTypeFromSpec(fnNode.returnTypeSpec, fnNode.returnType, &fnNode);
 
     std::vector<llvm::Type*> parameterTypes;
     std::vector<std::string> paramTypeNames;
@@ -2184,7 +2574,7 @@ void CodeGen::predeclareFunction(const FunctionASTNode& fnNode, const std::strin
 
     for (const auto& parameter : fnNode.parameters) {
         const std::string pName = resolveTypeName(parameter->typeSpec, parameter->type);
-        parameterTypes.push_back(getTypeFromSpec(parameter->typeSpec, parameter->type));
+        parameterTypes.push_back(getTypeFromSpec(parameter->typeSpec, parameter->type, parameter.get()));
         paramTypeNames.push_back(pName);
     }
 
@@ -2270,6 +2660,14 @@ void CodeGen::emitFunctionBody(FunctionASTNode& fnNode, const std::string& effec
         terminateUnfinishedBlocks(function);
     } else {
         if (!allReachablePathsReturn(function)) {
+            recordDiag(CodeGenDiag::makeMissingReturnPaths(
+                diagFilePath_,
+                effectiveName,
+                resolveTypeName(fnNode.returnTypeSpec, fnNode.returnType),
+                nodeLine(&fnNode),
+                nodeCol(&fnNode),
+                diagSourceText_
+            ));
             terminateUnfinishedBlocks(function);
             popScope();
             scopes = savedScopes;
@@ -2292,7 +2690,7 @@ void CodeGen::emitFunctionBody(FunctionASTNode& fnNode, const std::string& effec
 }
 
 void CodeGen::visit(FunctionASTNode& node) {
-emitFunctionBody(node, getFunctionSymbolName(node.name));
+    emitFunctionBody(node, getFunctionSymbolName(node.name));
 }
 
 void CodeGen::visit(ImplBlockASTNode& node) {
@@ -2336,8 +2734,18 @@ void CodeGen::visit(ForASTNode& node) {
     builder->CreateBr(conditionBlock);
     builder->SetInsertPoint(conditionBlock);
 
-    llvm::Value* condition = generateExpression(node.condition.get());
+    std::string condTypeName;
+    llvm::Value* condition = generateExpression(node.condition.get(), &condTypeName);
     if (!condition->getType()->isIntegerTy(1)) {
+        recordDiag(CodeGenDiag::makeNonBoolCondition(
+            diagFilePath_,
+            "for",
+            condTypeName,
+            {},
+            nodeLine(node.condition.get() ? node.condition.get() : &node),
+            nodeCol(node.condition.get() ? node.condition.get() : &node),
+            diagSourceText_
+        ));
         throw std::runtime_error(
             "The for condition must be a comparison or logical expression"
         );
@@ -2397,8 +2805,18 @@ void CodeGen::visit(WhileASTNode& node) {
     builder->CreateBr(conditionBlock);
     builder->SetInsertPoint(conditionBlock);
 
-    llvm::Value* condition = generateExpression(node.condition.get());
+    std::string condTypeName;
+    llvm::Value* condition = generateExpression(node.condition.get(), &condTypeName);
     if (!condition->getType()->isIntegerTy(1)) {
+        recordDiag(CodeGenDiag::makeNonBoolCondition(
+            diagFilePath_,
+            "while",
+            condTypeName,
+            {},
+            nodeLine(node.condition.get() ? node.condition.get() : &node),
+            nodeCol(node.condition.get() ? node.condition.get() : &node),
+            diagSourceText_
+        ));
         throw std::runtime_error(
             "The while condition must be a comparison or logical expression"
         );
@@ -2427,8 +2845,18 @@ void CodeGen::visit(WhileASTNode& node) {
 }
 
 void CodeGen::visit(IfASTNode& node) {
-    llvm::Value* condition = generateExpression(node.condition.get());
+    std::string condTypeName;
+    llvm::Value* condition = generateExpression(node.condition.get(), &condTypeName);
     if (!condition->getType()->isIntegerTy(1)) {
+        recordDiag(CodeGenDiag::makeNonBoolCondition(
+            diagFilePath_,
+            "if",
+            condTypeName,
+            {},
+            nodeLine(node.condition.get() ? node.condition.get() : &node),
+            nodeCol(node.condition.get() ? node.condition.get() : &node),
+            diagSourceText_
+        ));
         throw std::runtime_error(
             "The if condition must be a comparison or logical expression"
         );
@@ -2489,6 +2917,7 @@ void CodeGen::visit(ProgramASTNode& node) {
         throw std::runtime_error("Code generation has already been performed");
     }
 
+    diagnostics_.clear();
     currentModulePrefix.clear();
     importedAliases.clear();
     importedSymbols.clear();
@@ -2497,6 +2926,7 @@ void CodeGen::visit(ProgramASTNode& node) {
     functionTable.clear();
     structTable.clear();
     enumConstants.clear();
+    enumTypes.clear();
     breakTargets.clear();
     continueTargets.clear();
 
@@ -2599,7 +3029,6 @@ void CodeGen::visit(ProgramASTNode& node) {
         generateStatement(statement.get());
     }
 
-
     currentModulePrefix.clear();
 
     if (defaultMainFunction) {
@@ -2630,3 +3059,4 @@ void CodeGen::printIR() {
     }
     module->print(file, nullptr);
 }
+//me stobx

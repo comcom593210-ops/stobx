@@ -1,4 +1,3 @@
-
 cmake_minimum_required(VERSION 3.10)
 project(Stobx)
 
@@ -6,7 +5,11 @@ set(CMAKE_CXX_STANDARD 17)
 
 find_package(LLVM REQUIRED CONFIG)
 
-include_directories(${LLVM_INCLUDE_DIRS})
+include_directories(
+    ${LLVM_INCLUDE_DIRS}
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/auto_correction
+)
 separate_arguments(LLVM_DEFINITIONS_LIST NATIVE_COMMAND ${LLVM_DEFINITIONS})
 add_definitions(${LLVM_DEFINITIONS_LIST})
 
@@ -16,18 +19,18 @@ add_executable(stobx_llvm
     src/Parser.cpp
     src/CodeGen.cpp
     src/SP.cpp
-    src/DiagnosticUI.cpp
-    src/DiagnosticEngine.cpp
-    src/CorrectionEngine.cpp
-    src/DiagnosticCatalog.cpp
-
+    src/LexerDiag.cpp
+    src/ParserDiag.cpp
+    src/CodeGenDiag.cpp
+    src/auto_correction/DiagnosticUI.cpp
+    src/auto_correction/DiagnosticEngine.cpp
+    src/auto_correction/CorrectionEngine.cpp
+    src/auto_correction/DiagnosticCatalog.cpp
 )
 
 llvm_map_components_to_libnames(llvm_libs core support native)
 
-
 target_link_libraries(stobx_llvm
     ${llvm_libs}
-    
 )
 

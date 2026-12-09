@@ -1,51 +1,7 @@
+type Age = u32;
+
 do main() -> u32 {
-    let vl: u32 = 1;
-
-    match vl {
-        1 => {
-            pri("First floor");
-        },
-        2 => {
-            pri("Second floor");
-        },
-        3 => {
-            pri("Third floor");
-        },
-        _ => {
-            pri("Unknown floor");
-        }
-    }
-
-    let st: u32 = 2;
-
-    match st {
-        1 => {
-            pri("State one passed");
-        },
-        2 => {
-            pri("State two passed");
-        },
-        3 => {
-            pri("State three passed");
-        },
-        _ => {
-            pri("Default state passed");
-        }
-    }
-
-    let nm: u32 = 9;
-
-    match nm {
-        1 => {
-            pri("One passed");
-        },
-        2 => {
-            pri("Two passed");
-        },
-        _ => {
-            pri("Default passed");
-        }
-    }
-
+    let age: Age = 18;
+    pri(age);
     return 0;
 }
