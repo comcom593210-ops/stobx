@@ -1717,6 +1717,7 @@ void SemanticAnalyzer::visit(TryASTNode& node) {
 
 void SemanticAnalyzer::visit(FunctionCallASTNode& node) {
     std::string fnName = node.name;
+        bool hasImplicitSelf = false;
     if (fnName.empty() && node.callee) {
         if (auto* sc = dynamic_cast<ScopeResolutionASTNode*>(node.callee.get())) {
             const auto cands = buildPathCandidates(sc->path);
@@ -1735,6 +1736,20 @@ void SemanticAnalyzer::visit(FunctionCallASTNode& node) {
         } else if (auto* v = dynamic_cast<VariableASTNode*>(node.callee.get())) {
             fnName = v->name;
         }
+                } else if (auto* fld = dynamic_cast<FieldAccessASTNode*>(node.callee.get())) {
+            TypeInfo objTy = evalExpr(fld->object.get());
+            TypeInfo ownerTy = objTy.isPointer() ? objTy.derefOnce() : objTy;
+            if (!ownerTy.name.empty()) {
+                const std::string mSym = methodSymbolName(ownerTy.name, fld->field);
+                if (functions.count(mSym) != 0) {
+                    fnName = mSym;
+                    hasImplicitSelf = true;
+                }
+            }
+            if (fnName.empty()) {
+                fnName = fld->field;
+            }
+
     }
 
     const FunctionSignature* sig = findFunctionSignature(fnName);
@@ -1796,9 +1811,10 @@ void SemanticAnalyzer::visit(FunctionCallASTNode& node) {
         lastExprType = makeErrorType("undefined fn " + fnName);
         return;
     }
-
-    const size_t expectedCount = sig->paramTypes.size();
+    const size_t paramOffset = (hasImplicitSelf && sig->isMethod && !sig->paramTypes.empty()) ? 1u : 0u;
+    const size_t expectedCount = sig->paramTypes.size() - paramOffset;
     const size_t actualCount = node.arguments.size();
+
     if (sig->isVariadic) {
         if (actualCount < expectedCount) {
             recordDiagnostic(CodeGenDiag::makeArgumentCountMismatch(
@@ -1828,7 +1844,8 @@ void SemanticAnalyzer::visit(FunctionCallASTNode& node) {
     }
 
     for (size_t i = 0; i < actualCount; ++i) {
-        const TypeInfo* exp = (i < expectedCount) ? &sig->paramTypes[i] : nullptr;
+                const TypeInfo* exp = (i < expectedCount) ? &sig->paramTypes[i + paramOffset] : nullptr;
+
         TypeInfo argTy = evalExpr(node.arguments[i].get(), exp);
         if (exp && !exp->isError() && !argTy.isError()) {
             if (!isImplicitlyConvertible(*exp, argTy)) {
@@ -2720,6 +2737,7 @@ void SemanticAnalyzer::registerFunctionSignature(FunctionASTNode& fn, bool isMet
 
     for (const auto& p : fn.parameters) {
         if (!p) continue;
+                if (isMethod && p->name == "self") continue;
         sig.paramTypes.push_back(resolveTypeSpec(p->typeSpec, p->type, p->span));
     }
 
@@ -2794,6 +2812,7 @@ void SemanticAnalyzer::analyzeFunctionBody(FunctionASTNode& fn, bool isMethod, c
 
     for (const auto& p : fn.parameters) {
         if (!p) continue;
+                if (isMethod && p->name == "self") continue;
         SymbolInfo psym;
         psym.name = p->name;
         psym.mangledName = p->name;

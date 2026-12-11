@@ -1,0 +1,16 @@
+struct Point {
+    x: u32,
+    y: u32
+}
+
+impl Point {
+    do getX(self) -> u32 {
+        return self.x;
+    }
+}
+
+do main() -> i32 {
+    let p: Point = Point { x: 7, y: 9 };
+    pri(p.getX());
+    return 0;
+}
