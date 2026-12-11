@@ -22,15 +22,20 @@ add_executable(stobx_llvm
     src/LexerDiag.cpp
     src/ParserDiag.cpp
     src/CodeGenDiag.cpp
+    src/SemanticAnalyzer.cpp
     src/auto_correction/DiagnosticUI.cpp
     src/auto_correction/DiagnosticEngine.cpp
     src/auto_correction/CorrectionEngine.cpp
     src/auto_correction/DiagnosticCatalog.cpp
 )
 
-llvm_map_components_to_libnames(llvm_libs core support native)
+llvm_map_components_to_libnames(llvm_libs
+    core
+    support
+    passes
+    ${LLVM_TARGETS_TO_BUILD}
+)
 
 target_link_libraries(stobx_llvm
     ${llvm_libs}
 )
-

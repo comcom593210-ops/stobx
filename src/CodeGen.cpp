@@ -1,3062 +1,6739 @@
-
 #include "CodeGen.h"
 
+#include <llvm/ADT/DepthFirstIterator.h>
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/Analysis/ConstantFolding.h>
 #include <llvm/IR/Constants.h>
-#include <llvm/IR/DataLayout.h>
+#include <llvm/IR/DebugInfoMetadata.h>
+#include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/Function.h>
+#include <llvm/IR/GlobalValue.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Intrinsics.h>
+#include <llvm/IR/LegacyPassManager.h>
+#include <llvm/IR/Operator.h>
 #include <llvm/IR/Verifier.h>
+#include <llvm/MC/TargetRegistry.h>
+#include <llvm/Passes/PassBuilder.h>
+#include <llvm/Support/CodeGen.h>
+#include <llvm/Support/FileSystem.h>
+#include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
+#include <llvm/Target/TargetOptions.h>
+#include <llvm/TargetParser/Host.h>
+#include <llvm/TargetParser/Triple.h>
 
-#include <cerrno>
+#include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstdlib>
-#include <set>
-#include <stdexcept>
-#include <string>
-#include <string_view>
-#include <system_error>
-#include <unordered_set>
+#include <limits>
 #include <utility>
-#include <vector>
 
 using namespace stobx;
 
 namespace {
 
-bool hasLiveReturnInstruction(llvm::Function* fn) {
-    if (!fn) {
-        return false;
-    }
-    std::set<llvm::BasicBlock*> reachable;
-    std::vector<llvm::BasicBlock*> stack;
-    llvm::BasicBlock* entry = &fn->getEntryBlock();
-    reachable.insert(entry);
-    stack.push_back(entry);
+struct PrefixGuard {
+    std::string& ref;
+    std::string saved;
+    PrefixGuard(std::string& r, const std::string& n) : ref(r), saved(r) { ref = n; }
+    ~PrefixGuard() { ref = saved; }
+};
 
-    while (!stack.empty()) {
-        llvm::BasicBlock* bb = stack.back();
-        stack.pop_back();
-        for (llvm::Instruction& inst : *bb) {
-            if (llvm::isa<llvm::ReturnInst>(&inst)) {
-                return true;
-            }
-        }
-        if (const auto* term = bb->getTerminator()) {
-            if (llvm::isa<llvm::UnreachableInst>(term)) {
-                continue;
-            }
-            for (unsigned i = 0; i < term->getNumSuccessors(); ++i) {
-                llvm::BasicBlock* succ = term->getSuccessor(i);
-                if (succ && reachable.insert(succ).second) {
-                    stack.push_back(succ);
-                }
-            }
+struct SpeculativeGuard {
+    bool& ref;
+    bool saved;
+    explicit SpeculativeGuard(bool& r, bool val = true) : ref(r), saved(r) { ref = val; }
+    ~SpeculativeGuard() { ref = saved; }
+};
+
+struct ConstEvalDepthGuard {
+    int& depth;
+    bool ok = true;
+    explicit ConstEvalDepthGuard(int& d, int maxDepth) : depth(d) {
+        if (++depth > maxDepth) {
+            ok = false;
         }
     }
-    return false;
+    ~ConstEvalDepthGuard() {
+        if (depth > 0) --depth;
+    }
+};
+
+std::string joinPath(const std::vector<std::string>& parts, const std::string& sep = "__") {
+    std::string out;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) out += sep;
+        out += parts[i];
+    }
+    return out;
 }
 
-bool allReachablePathsReturn(llvm::Function* fn) {
-    if (!fn) {
-        return false;
+std::string stripQuotes(const std::string& raw) {
+    if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') {
+        return raw.substr(1, raw.size() - 2);
     }
-    std::set<llvm::BasicBlock*> visited;
-    std::vector<llvm::BasicBlock*> stack;
-    llvm::BasicBlock* entry = &fn->getEntryBlock();
-    visited.insert(entry);
-    stack.push_back(entry);
+    return raw;
+}
 
-    bool sawReturnPath = false;
+int hexDigitValue(char ch) noexcept {
+    const unsigned char uc = static_cast<unsigned char>(ch);
+    if (uc >= '0' && uc <= '9') return uc - '0';
+    if (uc >= 'a' && uc <= 'f') return 10 + (uc - 'a');
+    if (uc >= 'A' && uc <= 'F') return 10 + (uc - 'A');
+    return -1;
+}
 
-    while (!stack.empty()) {
-        llvm::BasicBlock* bb = stack.back();
-        stack.pop_back();
+void appendUtf8Codepoint(std::string& out, uint32_t cp) {
+    if (cp <= 0x7FU) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFU) {
+        out.push_back(static_cast<char>(0xC0U | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else if (cp <= 0xFFFFU) {
+        out.push_back(static_cast<char>(0xE0U | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80U | ((cp >> 6) & 0x3FU)));
+        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else {
+        out.push_back(static_cast<char>(0xF0U | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80U | ((cp >> 12) & 0x3FU)));
+        out.push_back(static_cast<char>(0x80U | ((cp >> 6) & 0x3FU)));
+        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    }
+}
 
-        const auto* term = bb->getTerminator();
-        if (!term) {
-            return false;
-        }
-        if (llvm::isa<llvm::UnreachableInst>(term)) {
-            if (bb->getName().starts_with("after.break") ||
-                bb->getName().starts_with("after.continue") ||
-                bb->getName().starts_with("after.return")) {
-                continue;
-            }
-            return false;
-        }
-        if (llvm::isa<llvm::ReturnInst>(term)) {
-            sawReturnPath = true;
+std::string decodeStringEscapesCharByChar(const std::string& rawBody) {
+    std::string out;
+    out.reserve(rawBody.size());
+    std::size_t i = 0;
+    while (i < rawBody.size()) {
+        const char ch = rawBody[i];
+        if (ch != '\\') {
+            out.push_back(ch);
+            ++i;
             continue;
         }
-        if (term->getNumSuccessors() == 0) {
-            return false;
+        if (i + 1 >= rawBody.size()) {
+            out.push_back('\\');
+            break;
         }
-        for (unsigned i = 0; i < term->getNumSuccessors(); ++i) {
-            llvm::BasicBlock* succ = term->getSuccessor(i);
-            if (succ && visited.insert(succ).second) {
-                stack.push_back(succ);
+        const char esc = rawBody[i + 1];
+        switch (esc) {
+            case 'n': out.push_back('\n'); i += 2; break;
+            case 't': out.push_back('\t'); i += 2; break;
+            case 'r': out.push_back('\r'); i += 2; break;
+            case '0': out.push_back('\0'); i += 2; break;
+            case '\\': out.push_back('\\'); i += 2; break;
+            case '\'': out.push_back('\''); i += 2; break;
+            case '"': out.push_back('"'); i += 2; break;
+            case 'x': {
+                if (i + 3 < rawBody.size()) {
+                    const int h1 = hexDigitValue(rawBody[i + 2]);
+                    const int h2 = hexDigitValue(rawBody[i + 3]);
+                    if (h1 >= 0 && h2 >= 0) {
+                        out.push_back(static_cast<char>((h1 << 4) | h2));
+                        i += 4;
+                        break;
+                    }
+                }
+                out.push_back('\\');
+                out.push_back('x');
+                i += 2;
+                break;
             }
+            case 'u': {
+                if (i + 3 < rawBody.size() && rawBody[i + 2] == '{') {
+                    const std::size_t closeBrace = rawBody.find('}', i + 3);
+                    if (closeBrace != std::string::npos && closeBrace > i + 3) {
+                        uint32_t cp = 0;
+                        bool valid = true;
+                        for (std::size_t k = i + 3; k < closeBrace; ++k) {
+                            const int hv = hexDigitValue(rawBody[k]);
+                            if (hv < 0 || cp > 0x10FFFFU / 16U) {
+                                valid = false;
+                                break;
+                            }
+                            cp = (cp << 4) | static_cast<uint32_t>(hv);
+                        }
+                        if (valid && cp <= 0x10FFFFU) {
+                            appendUtf8Codepoint(out, cp);
+                            i = closeBrace + 1;
+                            break;
+                        }
+                    }
+                } else if (i + 5 < rawBody.size()) {
+                    uint32_t cp = 0;
+                    bool valid = true;
+                    for (int k = 0; k < 4; ++k) {
+                        const int hv = hexDigitValue(rawBody[i + 2 + static_cast<std::size_t>(k)]);
+                        if (hv < 0) {
+                            valid = false;
+                            break;
+                        }
+                        cp = (cp << 4) | static_cast<uint32_t>(hv);
+                    }
+                    if (valid && cp <= 0x10FFFFU) {
+                        appendUtf8Codepoint(out, cp);
+                        i += 6;
+                        break;
+                    }
+                }
+                out.push_back('\\');
+                out.push_back('u');
+                i += 2;
+                break;
+            }
+            default:
+                out.push_back(esc);
+                i += 2;
+                break;
         }
     }
-
-    return sawReturnPath;
+    return out;
 }
 
-bool isZeroConstantValue(llvm::Value* v) noexcept {
-    if (!v) {
-        return false;
+unsigned char decodeCharEscape(const std::string& body) {
+    if (body.empty()) return 0;
+    const std::string decoded = decodeStringEscapesCharByChar(body);
+    if (decoded.empty()) return 0;
+    return static_cast<unsigned char>(decoded.front());
+}
+
+std::string stripMangledPrefixForDisplay(const std::string& sym) {
+    const std::size_t pos = sym.rfind("__");
+    if (pos != std::string::npos && pos + 2 < sym.size()) {
+        return sym.substr(pos + 2);
     }
-    if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
-        return ci->isZero();
+    return sym;
+}
+
+bool parseIntLiteral(const std::string& raw, uint64_t& outMag, bool& outNeg) {
+    outMag = 0;
+    outNeg = false;
+    std::string s;
+    s.reserve(raw.size());
+    for (char c : raw) {
+        if (c != '_') s.push_back(c);
     }
-    if (const auto* cf = llvm::dyn_cast<llvm::ConstantFP>(v)) {
-        return cf->isZero();
+    if (s.empty()) return false;
+    std::size_t idx = 0;
+    if (s[idx] == '-') {
+        outNeg = true;
+        ++idx;
+    } else if (s[idx] == '+') {
+        ++idx;
     }
-    return false;
+    if (idx >= s.size()) return false;
+
+    int base = 10;
+    if (s[idx] == '0' && idx + 1 < s.size()) {
+        const char p = static_cast<char>(std::tolower(static_cast<unsigned char>(s[idx + 1])));
+        if (p == 'x') { base = 16; idx += 2; }
+        else if (p == 'b') { base = 2; idx += 2; }
+        else if (p == 'o') { base = 8; idx += 2; }
+    }
+    if (idx >= s.size()) return false;
+
+    uint64_t val = 0;
+    for (; idx < s.size(); ++idx) {
+        const unsigned char uc = static_cast<unsigned char>(s[idx]);
+        int digit = -1;
+        if (std::isdigit(uc)) digit = uc - '0';
+        else if (uc >= 'a' && uc <= 'f') digit = 10 + (uc - 'a');
+        else if (uc >= 'A' && uc <= 'F') digit = 10 + (uc - 'A');
+        if (digit < 0 || digit >= base) return false;
+        const uint64_t ub = static_cast<uint64_t>(base);
+        const uint64_t ud = static_cast<uint64_t>(digit);
+        if (val > (std::numeric_limits<uint64_t>::max() - ud) / ub) return false;
+        val = val * ub + ud;
+    }
+    outMag = val;
+    return true;
+}
+
+bool literalFitsInt(uint64_t mag, bool neg, unsigned bw, bool isSigned) {
+    if (bw == 0 || bw > 64) return true;
+    if (isSigned) {
+        const uint64_t limit = (bw == 64) ? (1ULL << 63) : (1ULL << (bw - 1));
+        return neg ? (mag <= limit) : (mag <= limit - 1);
+    }
+    if (neg) return mag == 0;
+    return bw == 64 || mag <= ((1ULL << bw) - 1);
+}
+
+uint64_t fpToIntSat(double dv, bool isSigned, unsigned bw) {
+    if (bw == 0 || bw > 64) bw = 64;
+    if (std::isnan(dv)) return 0;
+    if (isSigned) {
+        const double lim = std::ldexp(1.0, static_cast<int>(bw) - 1);
+        if (dv <= -lim) return static_cast<uint64_t>(llvm::APInt::getSignedMinValue(bw).getSExtValue());
+        if (dv >= lim) return static_cast<uint64_t>(llvm::APInt::getSignedMaxValue(bw).getSExtValue());
+        return static_cast<uint64_t>(static_cast<int64_t>(dv));
+    }
+    if (dv <= 0.0) return 0;
+    if (dv >= std::ldexp(1.0, static_cast<int>(bw))) return llvm::APInt::getMaxValue(bw).getZExtValue();
+    return static_cast<uint64_t>(dv);
+}
+
+bool parseFloatLiteral(const std::string& raw, double& outVal) {
+    std::string cleaned;
+    cleaned.reserve(raw.size());
+    for (char c : raw) {
+        if (c != '_') cleaned.push_back(c);
+    }
+    if (cleaned.empty()) return false;
+
+    uint64_t intMag = 0;
+    bool intNeg = false;
+    if (parseIntLiteral(cleaned, intMag, intNeg)) {
+        outVal = intNeg ? -static_cast<double>(intMag) : static_cast<double>(intMag);
+        return true;
+    }
+
+    char* endPtr = nullptr;
+    const double v = std::strtod(cleaned.c_str(), &endPtr);
+    if (endPtr == cleaned.c_str() || *endPtr != '\0') return false;
+    outVal = v;
+    return true;
+}
+
+bool sameTypeStructure(const CodeGen::TypeInfo& a, const CodeGen::TypeInfo& b) {
+    if (a.pointerDepth != b.pointerDepth || a.isArray != b.isArray) return false;
+    if (a.isArray) {
+        if (a.hasArraySize != b.hasArraySize) return false;
+        if (a.hasArraySize && a.arraySize != b.arraySize) return false;
+        if (a.elementType && b.elementType) {
+            return sameTypeStructure(*a.elementType, *b.elementType);
+        }
+        return (!a.elementType && !b.elementType && a.name == b.name);
+    }
+    if (a.kind != b.kind) return false;
+    if (a.id.isValid() && b.id.isValid()) {
+        return a.id == b.id;
+    }
+    if (a.kind == CodeGen::TypeInfo::Kind::Struct ||
+        a.kind == CodeGen::TypeInfo::Kind::Union ||
+        a.kind == CodeGen::TypeInfo::Kind::Enum) {
+        return a.name == b.name;
+    }
+    return a.bitWidth == b.bitWidth;
 }
 
 } // namespace
 
-CodeGen::CodeGen() {
-    context = std::make_unique<llvm::LLVMContext>();
-    module = std::make_unique<llvm::Module>("StobxModule", *context);
-    builder = std::make_unique<llvm::IRBuilder<>>(*context);
+CodeGen::TypeInfo CodeGen::cloneNestedArrayType(const TypeInfo& src) {
+    TypeInfo copy = src;
+    if (src.elementType) {
+        copy.elementType = std::make_shared<TypeInfo>(cloneNestedArrayType(*src.elementType));
+    }
+    if (src.fnReturnType) {
+        copy.fnReturnType = std::make_shared<TypeInfo>(cloneNestedArrayType(*src.fnReturnType));
+    }
+    return copy;
 }
 
-void CodeGen::setSourceContext(std::string filePath, std::string sourceText) {
-    diagFilePath_ = filePath.empty() ? std::string("<input>") : std::move(filePath);
-    diagSourceText_ = std::move(sourceText);
+CodeGen::CodeGen(const std::string& moduleName, const std::string& cpuName)
+    : module(std::make_unique<llvm::Module>(moduleName, context)),
+      builder(std::make_unique<llvm::IRBuilder<>>(context)) {
+    configureTarget(cpuName);
 }
 
-const std::vector<CodeGenDiagnostic>& CodeGen::diagnostics() const noexcept {
-    return diagnostics_;
+CodeGen::~CodeGen() {
+    if (diBuilder && !debugInfoFinalized) {
+        diBuilder->finalize();
+        debugInfoFinalized = true;
+    }
 }
 
-std::string CodeGen::formatDiagnostics(bool useColor, bool includePoison) const {
-    return CodeGenDiag::formatAll(diagnostics_, useColor, includePoison);
+std::string CodeGen::fullTypeCacheKey(const TypeInfo& info) const {
+    std::string key = std::to_string(static_cast<int>(info.kind)) + ":" +
+                      std::to_string(info.bitWidth) + ":" +
+                      std::to_string(info.pointerDepth) + ":" +
+                      (info.isArray ? "A" : "S") + ":" +
+                      (info.hasArraySize ? std::to_string(info.arraySize) : "0") + ":" +
+                      (info.isMutable ? "M" : "I") + ":";
+    for (bool m : info.innerMut) {
+        key += (m ? "M" : "I");
+    }
+    key += ":" + info.name;
+    if (info.elementType) {
+        key += "<" + fullTypeCacheKey(*info.elementType) + ">";
+    }
+    if (info.hasFnSignature) {
+        key += std::string(":FN(") + (info.fnIsVariadic ? "V" : "F") + ";";
+        for (const auto& pt : info.fnParamTypes) {
+            key += fullTypeCacheKey(pt) + ",";
+        }
+        key += "->";
+        key += info.fnReturnType ? fullTypeCacheKey(*info.fnReturnType) : "void";
+        key += ")";
+    }
+    return key;
 }
 
-std::string CodeGen::formatDiagnosticsJson() const {
-    return CodeGenDiag::toJson(diagnostics_);
+CodeGen::TypeId CodeGen::assignTypeId(const TypeInfo& info) {
+    const std::string key = fullTypeCacheKey(info);
+    auto it = canonicalTypeIds.find(key);
+    if (it != canonicalTypeIds.end()) {
+        return TypeId{it->second};
+    }
+    const uint32_t fresh = nextTypeIdCounter++;
+    canonicalTypeIds[key] = fresh;
+    return TypeId{fresh};
 }
 
-uint32_t CodeGen::nodeLine(const ASTNode* node) const noexcept {
-    return (node && node->span.start.line > 0) ? node->span.start.line : 1u;
+CodeGen::TypeInfo CodeGen::realArrayType(llvm::Value* v, const TypeInfo& ty) const {
+    if (v) {
+        const llvm::Value* stripped = v->stripPointerCasts();
+        auto it = decayedArrayMap.find(stripped);
+        if (it != decayedArrayMap.end() && it->second.valid &&
+            activeDecayedArrayKeys.count(stripped) != 0) {
+            return cloneNestedArrayType(it->second.arrayType);
+        }
+        auto rawIt = decayedArrayMap.find(v);
+        if (rawIt != decayedArrayMap.end() && rawIt->second.valid &&
+            activeDecayedArrayKeys.count(v) != 0) {
+            return cloneNestedArrayType(rawIt->second.arrayType);
+        }
+    }
+    return cloneNestedArrayType(ty);
 }
 
-uint32_t CodeGen::nodeCol(const ASTNode* node) const noexcept {
-    return (node && node->span.start.column > 0) ? node->span.start.column : 1u;
+void CodeGen::registerDecayedArrayEntry(llvm::Value* addr, const TypeInfo& arrTy) {
+    if (!addr || speculativeMode) return;
+
+    invalidateDecayedArrayEntry(addr);
+
+    DecayedArrayRecord rec;
+    rec.arrayType = cloneNestedArrayType(arrTy);
+    rec.valid = true;
+    rec.generation = ++decayedArrayGeneration;
+
+    const llvm::Value* stripped = addr->stripPointerCasts();
+    decayedArrayMap[stripped] = rec;
+    activeDecayedArrayKeys.insert(stripped);
+    if (!scopeDecayedArrayKeys.empty()) {
+        scopeDecayedArrayKeys.back().push_back(stripped);
+    }
+
+    if (stripped != addr) {
+        decayedArrayMap[addr] = rec;
+        activeDecayedArrayKeys.insert(addr);
+        if (!scopeDecayedArrayKeys.empty()) {
+            scopeDecayedArrayKeys.back().push_back(addr);
+        }
+    }
 }
 
-std::vector<std::string> CodeGen::collectVisibleVariableNames() const {
-    std::vector<std::string> names;
-    std::unordered_set<std::string> seen;
-    for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
-        for (const auto& kv : *it) {
-            if (seen.insert(kv.first).second) {
-                names.push_back(kv.first);
+void CodeGen::invalidateDecayedArrayEntry(const llvm::Value* addr) {
+    if (!addr) return;
+
+    const llvm::Value* stripped = addr->stripPointerCasts();
+    activeDecayedArrayKeys.erase(stripped);
+    decayedArrayMap.erase(stripped);
+
+    if (stripped != addr) {
+        activeDecayedArrayKeys.erase(addr);
+        decayedArrayMap.erase(addr);
+    }
+}
+
+void CodeGen::clearDecayedArrayState() {
+    decayedArrayMap.clear();
+    activeDecayedArrayKeys.clear();
+    scopeDecayedArrayKeys.clear();
+    lastValueIsDecayedArray = false;
+    lastDecayType = TypeInfo{};
+}
+
+bool CodeGen::isReservedLibcSymbol(const std::string& sym) const noexcept {
+    static const std::unordered_set<std::string> kReserved = {
+        "exit", "write", "_write", "malloc", "calloc", "realloc", "free",
+        "memcpy", "memmove", "memset", "memcmp",
+        "strlen", "strcmp", "strncmp", "strcpy", "strncpy", "strcat", "strncat",
+        "printf", "snprintf", "vsnprintf", "puts", "putchar", "getchar", "fopen", "fclose", "fread", "fwrite",
+        "abort", "abs", "labs", "llabs", "rand", "srand", "atoi", "atol", "atoll", "strtol", "strtoul"
+    };
+    return kReserved.count(sym) != 0;
+}
+
+bool CodeGen::isTargetWindows() const noexcept {
+    if (targetMachine) {
+        return targetMachine->getTargetTriple().isOSWindows();
+    }
+    if (!targetTripleStr.empty()) {
+        return llvm::Triple(targetTripleStr).isOSWindows();
+    }
+#if defined(_WIN32)
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool CodeGen::isBlockReachable(llvm::BasicBlock* bb) const {
+    if (!bb || !currentFunction || currentFunction->empty()) return false;
+    llvm::SmallPtrSet<llvm::BasicBlock*, 32> visited;
+    for (llvm::BasicBlock* b : llvm::depth_first(&currentFunction->getEntryBlock())) {
+        visited.insert(b);
+    }
+    return visited.count(bb) != 0;
+}
+
+bool CodeGen::computeCheckedArrayElements(const TypeInfo& arrTy, uint64_t& outElements, const Span& span) {
+    outElements = 1ULL;
+    const TypeInfo* cur = &arrTy;
+    while (cur && cur->isArray && cur->pointerDepth == 0) {
+        if (!cur->hasArraySize || cur->arraySize == 0) {
+            reportErrorAt("C011", "Array dimension size must be a positive constant", span);
+            return false;
+        }
+        if (cur->arraySize > kMaxArrayElements || outElements > kMaxArrayElements / cur->arraySize) {
+            reportErrorAt("C011", "Nested array element count exceeds maximum allowed elements", span);
+            return false;
+        }
+        outElements *= cur->arraySize;
+        cur = cur->elementType.get();
+    }
+    return true;
+}
+
+bool CodeGen::checkedByteSize(llvm::Type* llvmTy, uint64_t& outBytes, const Span& span) {
+    outBytes = 0;
+    if (!llvmTy || llvmTy->isVoidTy()) return true;
+    const llvm::DataLayout& dl = module->getDataLayout();
+    if (auto* arrTy = llvm::dyn_cast<llvm::ArrayType>(llvmTy)) {
+        const uint64_t count = arrTy->getNumElements();
+        uint64_t elemBytes = 0;
+        if (!checkedByteSize(arrTy->getElementType(), elemBytes, span)) return false;
+        if (elemBytes > 0 && count > std::numeric_limits<uint64_t>::max() / elemBytes) {
+            reportErrorAt("C011", "Array byte size overflows 64-bit address space", span);
+            return false;
+        }
+        outBytes = count * elemBytes;
+        return true;
+    }
+    outBytes = dl.getTypeAllocSize(llvmTy);
+    return true;
+}
+
+bool CodeGen::validateArrayAllocationSize(const TypeInfo& arrTy, bool stackAlloc, const Span& span) {
+    if (!arrTy.isArray || arrTy.pointerDepth != 0) return true;
+    uint64_t totalElems = 0;
+    if (!computeCheckedArrayElements(arrTy, totalElems, span)) {
+        return false;
+    }
+    llvm::Type* llvmArrTy = resolveLLVMType(arrTy);
+    if (!llvmArrTy) return true;
+    uint64_t bytes = 0;
+    if (!checkedByteSize(llvmArrTy, bytes, span)) {
+        return false;
+    }
+    if (stackAlloc && bytes > kMaxStackAllocBytes) {
+        reportErrorAt(
+            "C011",
+            "Stack array allocation of " + std::to_string(bytes) +
+            " bytes exceeds stack limit (" + std::to_string(kMaxStackAllocBytes) + " bytes)",
+            span
+        );
+        return false;
+    }
+    return true;
+}
+
+void CodeGen::emitAggregateZero(llvm::Value* dstPtr, llvm::Type* llvmTy, const Span& span) {
+    if (!dstPtr || !llvmTy || llvmTy->isVoidTy() || !requireInsertBlock(span, "emitAggregateZero")) return;
+    uint64_t bytes = 0;
+    if (!checkedByteSize(llvmTy, bytes, span) || bytes == 0) return;
+    if (bytes > kLargeAggregateThresholdBytes) {
+        builder->CreateMemSet(
+            dstPtr,
+            llvm::ConstantInt::get(getInt8Type(), 0, false),
+            llvm::ConstantInt::get(getIntPtrType(), bytes, false),
+            llvm::MaybeAlign(),
+            false
+        );
+    } else {
+        builder->CreateStore(llvm::Constant::getNullValue(llvmTy), dstPtr);
+    }
+}
+
+void CodeGen::emitAggregateCopy(llvm::Value* dstPtr, llvm::Value* srcPtr, llvm::Type* llvmTy, const Span& span) {
+    if (!dstPtr || !srcPtr || !llvmTy || llvmTy->isVoidTy() || !requireInsertBlock(span, "emitAggregateCopy")) return;
+    uint64_t bytes = 0;
+    if (!checkedByteSize(llvmTy, bytes, span) || bytes == 0) return;
+    if (bytes > kLargeAggregateThresholdBytes) {
+        builder->CreateMemMove(
+            dstPtr,
+            llvm::MaybeAlign(),
+            srcPtr,
+            llvm::MaybeAlign(),
+            llvm::ConstantInt::get(getIntPtrType(), bytes, false),
+            false
+        );
+    } else {
+        llvm::Value* loaded = builder->CreateLoad(llvmTy, srcPtr, "agg.copy.load");
+        builder->CreateStore(loaded, dstPtr);
+    }
+}
+
+void CodeGen::applyFunctionSecurityAttributes(llvm::Function* fn, bool isMain) {
+    if (!fn) return;
+    fn->addFnAttr("probe-stack", "inline-asm");
+    fn->addFnAttr("stack-probe-size", "4096");
+    if (!isMain) {
+        fn->addFnAttr(llvm::Attribute::StackProtectStrong);
+    }
+}
+
+bool CodeGen::canEscapedLocalPointer(llvm::Value* val, const TypeInfo& ty) const {
+    if (!val || !ty.isPointer()) return false;
+    std::vector<const llvm::Value*> worklist;
+    std::unordered_set<const llvm::Value*> visited;
+    worklist.push_back(val);
+
+    while (!worklist.empty() && visited.size() < 64) {
+        const llvm::Value* cur = worklist.back();
+        worklist.pop_back();
+        if (!cur) continue;
+        cur = cur->stripPointerCasts();
+        if (!visited.insert(cur).second) continue;
+
+        if (isStackLocalAddress(const_cast<llvm::Value*>(cur))) return true;
+        if (localStackAllocas.count(cur) != 0) return true;
+
+        if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(cur)) {
+            worklist.push_back(gep->getPointerOperand());
+        } else if (const auto* li = llvm::dyn_cast<llvm::LoadInst>(cur)) {
+            const llvm::Value* ptrOp = li->getPointerOperand()->stripPointerCasts();
+            if (localPointerHolders.count(ptrOp) != 0) {
+                return true;
+            }
+        } else if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(cur)) {
+            for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+                worklist.push_back(phi->getIncomingValue(i));
+            }
+        } else if (const auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
+            worklist.push_back(sel->getTrueValue());
+            worklist.push_back(sel->getFalseValue());
+        }
+    }
+    return false;
+}
+
+void CodeGen::emitSignedIntegerLiteral(uint64_t mag, bool neg, const Span& span) {
+    if (activeExpectedType && activeExpectedType->kind == TypeInfo::Kind::Bool &&
+        activeExpectedType->pointerDepth == 0 && !activeExpectedType->isArray) {
+        lastTypeInfo = makeBuiltinTypeInfo("bool");
+        lastValue = llvm::ConstantInt::get(getBoolType(), (mag != 0) ? 1ULL : 0ULL, false);
+        lastValueIsPointer = false;
+        lastValueIsLValue = false;
+        lastValueIsMutable = false;
+        return;
+    }
+
+    if (activeExpectedType && activeExpectedType->isIntegerLike() && activeExpectedType->kind != TypeInfo::Kind::Bool) {
+        lastTypeInfo = *activeExpectedType;
+        lastTypeInfo.isMutable = false;
+        llvm::Type* llvmIntTy = resolveLLVMType(lastTypeInfo);
+        if (!llvmIntTy || !llvmIntTy->isIntegerTy()) {
+            lastTypeInfo = makeBuiltinTypeInfo("i64");
+            llvmIntTy = getInt64Type();
+        }
+        const unsigned bw = llvmIntTy->getIntegerBitWidth();
+        if (!literalFitsInt(mag, neg, bw, isSignedIntType(lastTypeInfo))) {
+            reportWarningAt("W002", "Integer literal does not fit in '" +
+                lastTypeInfo.toString() + "' and will be truncated", span);
+        }
+        const uint64_t bits = neg ? (0ULL - mag) : mag;
+        lastValue = llvm::ConstantInt::get(context, llvm::APInt(64, bits).zextOrTrunc(bw));
+        lastValueIsPointer = false;
+        lastValueIsLValue = false;
+        lastValueIsMutable = false;
+        return;
+    }
+
+    if (neg) {
+        if (mag > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL) {
+            reportErrorAt("C005", "Negative integer literal out of range", span);
+            lastTypeInfo = makeBuiltinTypeInfo("i64");
+            lastValue = getDefaultZeroConstant(lastTypeInfo);
+            lastValueIsPointer = false;
+            lastValueIsLValue = false;
+            lastValueIsMutable = false;
+            return;
+        }
+        lastTypeInfo = makeBuiltinTypeInfo("i64");
+        const uint64_t bits = (mag == static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL)
+            ? static_cast<uint64_t>(std::numeric_limits<int64_t>::min())
+            : (0ULL - mag);
+        lastValue = llvm::ConstantInt::get(getInt64Type(), bits, true);
+    } else if (mag > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        lastTypeInfo = makeBuiltinTypeInfo("u64");
+        lastValue = llvm::ConstantInt::get(getInt64Type(), mag, false);
+    } else {
+        lastTypeInfo = makeBuiltinTypeInfo("i64");
+        lastValue = llvm::ConstantInt::get(getInt64Type(), mag, true);
+    }
+    lastValueIsPointer = false;
+    lastValueIsLValue = false;
+    lastValueIsMutable = false;
+}
+
+void CodeGen::registerImplMethods(ImplBlockASTNode& node, bool emitBodies) {
+    const std::string targetRaw = node.targetType;
+    const std::string ownerName = applyModulePrefix(targetRaw);
+
+    TypeInfo selfBaseTy = makeBuiltinTypeInfo(targetRaw, node.span);
+    if (selfBaseTy.name.empty() && !ownerName.empty()) {
+        selfBaseTy.name = ownerName;
+    }
+    if (selfBaseTy.pointerDepth > 1 || (selfBaseTy.pointerDepth == 1 && selfBaseTy.kind == TypeInfo::Kind::Pointer)) {
+        reportErrorAt("C012", "Method receiver cannot be a multi-level pointer '" + selfBaseTy.toString() + "'", node.span);
+        return;
+    }
+    if (!selfBaseTy.isPointer() && !selfBaseTy.isArray &&
+        (selfBaseTy.kind == TypeInfo::Kind::Struct || selfBaseTy.kind == TypeInfo::Kind::Union)) {
+        finalizeStructOrUnionBody(selfBaseTy.name, node.span);
+    }
+
+    const bool selfMut = selfBaseTy.isMutable;
+    TypeInfo selfPtrTy = selfBaseTy.isPointer() ? selfBaseTy : selfBaseTy.pointerTo(selfMut);
+    selfPtrTy.isMutable = selfMut;
+
+    for (const auto& methodPtr : node.methods) {
+        if (!methodPtr) continue;
+        const std::string mSym = methodSymbolName(ownerName, methodPtr->name);
+        TypeInfo mRet = resolveTypeSpec(methodPtr->returnTypeSpec, methodPtr->returnType, methodPtr->span);
+        if (!mRet.isPointer() && !mRet.isArray &&
+            (mRet.kind == TypeInfo::Kind::Struct || mRet.kind == TypeInfo::Kind::Union)) {
+            finalizeStructOrUnionBody(mRet.name, methodPtr->span);
+        }
+
+        const bool hasSelf = std::any_of(
+            methodPtr->parameters.begin(),
+            methodPtr->parameters.end(),
+            [](const auto& p) { return p && p->name == "self"; }
+        );
+
+        TypeInfo effectiveSelfTy = selfPtrTy;
+        if (hasSelf) {
+            for (const auto& p : methodPtr->parameters) {
+                if (p && p->name == "self") {
+                    const bool explicitMut = p->isMutable || p->typeSpec.isMutable;
+                    if (p->typeSpec.pointerDepth > 1) {
+                        reportErrorAt("C012", "Method 'self' cannot be a multi-level pointer", p->span.isValid() ? p->span : methodPtr->span);
+                    }
+                    if (selfBaseTy.isPointer()) {
+                        effectiveSelfTy = selfBaseTy;
+                        effectiveSelfTy.isMutable = explicitMut || selfBaseTy.isMutable;
+                    } else {
+                        effectiveSelfTy = selfBaseTy.pointerTo(explicitMut);
+                        effectiveSelfTy.isMutable = explicitMut;
+                    }
+                    break;
+                }
+            }
+        }
+
+        std::vector<TypeInfo> mParams;
+        std::vector<std::string> mNames;
+        if (hasSelf) {
+            mParams.push_back(effectiveSelfTy);
+            mNames.push_back("self");
+        }
+
+        for (const auto& p : methodPtr->parameters) {
+            if (!p || p->name == "self") continue;
+            TypeInfo pt = resolveTypeSpec(p->typeSpec, p->type, p->span);
+            if (!pt.isPointer()) {
+                pt.isMutable = p->isMutable || p->typeSpec.isMutable;
+            }
+            if (!pt.isPointer() && !pt.isArray &&
+                (pt.kind == TypeInfo::Kind::Struct || pt.kind == TypeInfo::Kind::Union)) {
+                finalizeStructOrUnionBody(pt.name, p->span);
+            }
+            mParams.push_back(pt);
+            mNames.push_back(p->name);
+        }
+
+        llvm::Function* mFn = declareFunctionPrototype(
+            mSym, mRet, mParams, mNames, false, methodPtr->isExtern, hasSelf, methodPtr->span
+        );
+        if (emitBodies && !methodPtr->isExtern && mFn && mFn->empty()) {
+            emitFunctionBody(*methodPtr, mSym, mRet, mParams, hasSelf, hasSelf ? &effectiveSelfTy : nullptr);
+        }
+    }
+}
+
+void CodeGen::declareTopLevelVariable(VariableDeclarationASTNode& node) {
+    if (declaredTopLevelVars.count(&node) != 0) return;
+    declaredTopLevelVars.insert(&node);
+
+    const bool isLocalStatic = (scopes.size() > 1) && node.isStatic;
+    const std::string rawSym = isLocalStatic && currentFunction
+        ? (currentFunction->getName().str() + "." + node.name + "." + std::to_string(staticCounter[currentFunction->getName().str() + "." + node.name]++))
+        : applyModulePrefix(node.name);
+    const std::string globalSymName = isReservedLibcSymbol(rawSym) ? ("stobx_" + rawSym) : rawSym;
+
+    const bool hasExplicitType = !node.type.empty() || !node.typeSpec.name.empty() ||
+                                 node.typeSpec.isFunctionType || node.typeSpec.elementType != nullptr ||
+                                 node.typeSpec.pointerDepth > 0;
+    TypeInfo varTy;
+    if (hasExplicitType) {
+        varTy = resolveTypeSpec(node.typeSpec, node.type, node.span);
+    } else if (node.value) {
+        TypeInfo hint = makeBuiltinTypeInfo("i64");
+        TypeInfo cTy;
+        llvm::Constant* cInit = evaluateConstantExpr(node.value.get(), hint, &cTy);
+        if (cInit) {
+            varTy = cTy;
+        } else {
+            varTy = typeOfExprNoEmit(node.value.get());
+        }
+    } else {
+        varTy = makeBuiltinTypeInfo("i64");
+    }
+
+    if (!varTy.isPointer()) {
+        varTy.isMutable = node.isMutable || node.typeSpec.isMutable;
+    }
+
+    if (!varTy.isPointer() && !varTy.isArray &&
+        (varTy.kind == TypeInfo::Kind::Struct || varTy.kind == TypeInfo::Kind::Union)) {
+        finalizeStructOrUnionBody(varTy.name, node.span);
+    }
+
+    if (varTy.isArray && varTy.pointerDepth == 0) {
+        validateArrayAllocationSize(varTy, false, node.span);
+    }
+
+    llvm::Type* llvmTy = resolveLLVMType(varTy);
+    if (!llvmTy || llvmTy->isVoidTy()) {
+        varTy = makeBuiltinTypeInfo("i64");
+        llvmTy = getInt64Type();
+    }
+
+    llvm::Constant* initConst = nullptr;
+    bool needsRuntimeInit = false;
+
+    if (node.value) {
+        TypeInfo constTy;
+        initConst = evaluateConstantExpr(node.value.get(), varTy, &constTy, false);
+        if (initConst) {
+            if (varTy.kind == TypeInfo::Kind::Bool && varTy.pointerDepth == 0 && !varTy.isArray) {
+                if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(initConst)) {
+                    initConst = llvm::ConstantInt::get(getBoolType(), !ci->isZero() ? 1ULL : 0ULL, false);
+                } else if (auto* cfp = llvm::dyn_cast<llvm::ConstantFP>(initConst)) {
+                    initConst = llvm::ConstantInt::get(getBoolType(), !cfp->isZero() ? 1ULL : 0ULL, false);
+                }
+            } else if (initConst->getType() != llvmTy) {
+                if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(initConst)) {
+                    if (llvmTy->isIntegerTy()) {
+                        const unsigned bw = llvmTy->getIntegerBitWidth();
+                        initConst = llvm::ConstantInt::get(
+                            context,
+                            isSignedIntType(constTy) ? ci->getValue().sextOrTrunc(bw) : ci->getValue().zextOrTrunc(bw)
+                        );
+                    } else if (llvmTy->isFloatingPointTy()) {
+                        const double dv = isSignedIntType(constTy)
+                            ? static_cast<double>(ci->getSExtValue())
+                            : static_cast<double>(ci->getZExtValue());
+                        initConst = llvm::ConstantFP::get(llvmTy, dv);
+                    } else if (llvmTy->isPointerTy()) {
+                        reportErrorAt("C005", "Cannot implicitly convert integer to pointer in global initializer", node.span);
+                        initConst = llvm::ConstantPointerNull::get(getPtrType());
+                    }
+                } else if (auto* cfp = llvm::dyn_cast<llvm::ConstantFP>(initConst)) {
+                    if (llvmTy->isFloatingPointTy()) {
+                        initConst = llvm::ConstantFP::get(llvmTy, cfp->getValueAPF().convertToDouble());
+                    } else if (llvmTy->isIntegerTy()) {
+                        reportWarningAt("W009", "Implicit float to integer conversion in global initializer", node.span);
+                        const unsigned bw = llvmTy->getIntegerBitWidth();
+                        initConst = llvm::ConstantInt::get(
+                            context,
+                            llvm::APInt(64, fpToIntSat(cfp->getValueAPF().convertToDouble(), isSignedIntType(varTy), bw)).zextOrTrunc(bw)
+                        );
+                    }
+                } else if (initConst->getType()->isPointerTy() && llvmTy->isPointerTy()) {
+                    if (!varTy.isPointer() && varTy.isStringType()) {
+                        initConst = llvm::ConstantPointerNull::get(getPtrType());
+                    }
+                }
+            }
+            if (initConst && varTy.isPointer() && varTy.isMutable && dynamic_cast<StringASTNode*>(node.value.get())) {
+                reportErrorAt("C002", "Cannot initialize mutable pointer with string literal", node.span);
+            }
+            if (!initConst || initConst->getType() != llvmTy) {
+                initConst = getDefaultZeroConstant(varTy);
+                if (initConst->getType() != llvmTy) {
+                    initConst = llvm::Constant::getNullValue(llvmTy);
+                }
+                needsRuntimeInit = true;
+            }
+        } else {
+            initConst = getDefaultZeroConstant(varTy);
+            if (initConst->getType() != llvmTy) {
+                initConst = llvm::Constant::getNullValue(llvmTy);
+            }
+            needsRuntimeInit = true;
+        }
+    } else {
+        initConst = getDefaultZeroConstant(varTy);
+        if (initConst->getType() != llvmTy) {
+            initConst = llvm::Constant::getNullValue(llvmTy);
+        }
+    }
+
+    const bool effectiveMutable = node.isMutable || node.typeSpec.isMutable;
+    const bool isConstGlobal = (!effectiveMutable && !node.isStatic && !needsRuntimeInit &&
+                                  !varTy.isPointer() && !varTy.isArray && varTy.kind != TypeInfo::Kind::Struct && varTy.kind != TypeInfo::Kind::Union);
+    llvm::GlobalValue::LinkageTypes linkage = isLocalStatic
+        ? llvm::GlobalValue::PrivateLinkage
+        : llvm::GlobalValue::ExternalLinkage;
+
+    llvm::GlobalVariable* gv = module->getNamedGlobal(globalSymName);
+    if (gv) {
+        if (gv->getValueType() != llvmTy) {
+            reportErrorAt("C013", "Conflicting global declaration for '" + globalSymName + "'", node.span);
+        }
+        if (initConst && gv->isDeclaration()) {
+            gv->setInitializer(initConst);
+            gv->setConstant(isConstGlobal);
+        }
+    } else {
+        gv = new llvm::GlobalVariable(
+            *module,
+            llvmTy,
+            isConstGlobal,
+            linkage,
+            initConst,
+            globalSymName
+        );
+    }
+
+    if (needsRuntimeInit && node.value) {
+        if (isLocalStatic && currentFunction && builder->GetInsertBlock()) {
+            llvm::GlobalVariable* guardGV = new llvm::GlobalVariable(
+                *module,
+                getBoolType(),
+                false,
+                llvm::GlobalValue::PrivateLinkage,
+                llvm::ConstantInt::get(getBoolType(), 0, false),
+                globalSymName + ".init_guard"
+            );
+            llvm::Value* alreadyInit = builder->CreateLoad(getBoolType(), guardGV, "static.guard.load");
+            llvm::BasicBlock* initBB = llvm::BasicBlock::Create(context, "static.init", currentFunction);
+            llvm::BasicBlock* contBB = llvm::BasicBlock::Create(context, "static.cont", currentFunction);
+            builder->CreateCondBr(alreadyInit, contBB, initBB);
+
+            builder->SetInsertPoint(initBB);
+            TypeInfo initTy;
+            llvm::Value* initVal = generateExpression(node.value.get(), &initTy, nullptr, nullptr, &varTy);
+            initVal = requireValue(initVal, initTy, node.value ? node.value->span : node.span);
+            if (varTy.isArray && varTy.pointerDepth == 0) {
+                emitArrayCopy(gv, initVal, varTy, &initTy, node.span);
+            } else {
+                llvm::Value* coerced = castValueToType(initVal, initTy, varTy, node.span);
+                builder->CreateStore(coerced, gv);
+            }
+            builder->CreateStore(llvm::ConstantInt::get(getBoolType(), 1, false), guardGV);
+            emitBranchIfNotTerminated(contBB);
+            builder->SetInsertPoint(contBB);
+        } else {
+            pendingRuntimeGlobalInits.push_back(PendingRuntimeGlobalInit{
+                gv, varTy, &node, currentModulePrefix
+            });
+        }
+    }
+
+    VarBinding vb;
+    vb.pointer = gv;
+    vb.llvmType = llvmTy;
+    vb.typeInfo = varTy;
+    vb.isMutable = effectiveMutable;
+    vb.isConst = !effectiveMutable;
+    vb.isStatic = node.isStatic;
+    vb.isExtern = false;
+    vb.isString = varTy.isStringType();
+    vb.isStackLocal = false;
+    vb.declLine = node.span.isValid() ? node.span.start.line : 1u;
+    vb.declColumn = node.span.isValid() ? node.span.start.column : 1u;
+    vb.declLength = node.name.empty() ? 1u : static_cast<uint32_t>(CodeGenDiag::utf8CodepointCount(node.name));
+    declareVariable(node.name, vb, globalSymName);
+}
+
+llvm::Value* CodeGen::requireValue(llvm::Value* v, TypeInfo& t, const Span& s) {
+    if (v) return v;
+    reportErrorAt("C005", "void value used as a value", s);
+    t = makeBuiltinTypeInfo("i64");
+    return getDefaultZeroConstant(t);
+}
+
+bool CodeGen::isStackLocalAddress(llvm::Value* addr) const {
+    if (!addr) return false;
+    {
+        llvm::Value* base = addr;
+        for (int i = 0; i < 16; ++i) {
+            base = base->stripPointerCasts();
+            if (localStackAllocas.count(base) != 0) return true;
+            if (auto* g = llvm::dyn_cast<llvm::GEPOperator>(base)) base = g->getPointerOperand();
+            else break;
+        }
+        if (llvm::isa<llvm::AllocaInst>(base)) return true;
+        addr = base;
+    }
+    if (llvm::isa<llvm::AllocaInst>(addr) || localStackAllocas.count(addr) != 0) return true;
+    for (const auto& sc : scopes) {
+        for (const auto& kv : sc) {
+            if (kv.second.pointer == addr && kv.second.isStackLocal) {
+                return true;
             }
         }
     }
-    return names;
+    return false;
 }
 
-std::vector<std::string> CodeGen::collectKnownFunctionNames() const {
-    std::vector<std::string> names;
-    names.reserve(functionTable.size() + importedSymbols.size());
-    std::unordered_set<std::string> seen;
-    for (const auto& kv : functionTable) {
-        if (seen.insert(kv.first).second) {
-            names.push_back(kv.first);
+void CodeGen::configureTarget(const std::string& cpuName) {
+    llvm::InitializeAllTargetInfos();
+    llvm::InitializeAllTargets();
+    llvm::InitializeAllTargetMCs();
+    llvm::InitializeAllAsmParsers();
+    llvm::InitializeAllAsmPrinters();
+
+    targetTripleStr = llvm::sys::getDefaultTargetTriple();
+    llvm::Triple targetTriple(targetTripleStr);
+
+#if defined(LLVM_VERSION_MAJOR) && LLVM_VERSION_MAJOR >= 21
+    module->setTargetTriple(targetTriple);
+#else
+    module->setTargetTriple(targetTripleStr);
+#endif
+
+    std::string errStr;
+    const llvm::Target* target = llvm::TargetRegistry::lookupTarget(targetTripleStr, errStr);
+    if (!target) {
+        reportErrorAt("C000", "Failed to lookup LLVM target '" + targetTripleStr + "': " + errStr, Span{});
+        return;
+    }
+
+    configuredCPU = !cpuName.empty() ? cpuName : std::string("generic");
+
+    llvm::TargetOptions opt;
+#if defined(LLVM_VERSION_MAJOR) && LLVM_VERSION_MAJOR >= 21
+    targetMachine = std::unique_ptr<llvm::TargetMachine>(
+        target->createTargetMachine(targetTriple, configuredCPU, "", opt, llvm::Reloc::PIC_)
+    );
+#else
+    targetMachine = std::unique_ptr<llvm::TargetMachine>(
+        target->createTargetMachine(targetTripleStr, configuredCPU, "", opt, llvm::Reloc::PIC_)
+    );
+#endif
+    if (!targetMachine) {
+        reportErrorAt("C000", "Failed to create LLVM TargetMachine", Span{});
+        return;
+    }
+
+    module->setDataLayout(targetMachine->createDataLayout());
+}
+
+void CodeGen::generate(ProgramASTNode* program, const std::string& fileName, const std::string& sourceTextArg) {
+    diagnostics.clear();
+    if (!fileName.empty()) {
+        sourceFileName = fileName;
+    }
+    sourceText = sourceTextArg;
+    const std::string modName = module ? module->getName().str() : std::string("stobx_module");
+    module = std::make_unique<llvm::Module>(modName, context);
+    builder = std::make_unique<llvm::IRBuilder<>>(context);
+    if (targetMachine) {
+        module->setDataLayout(targetMachine->createDataLayout());
+#if defined(LLVM_VERSION_MAJOR) && LLVM_VERSION_MAJOR >= 21
+        module->setTargetTriple(targetMachine->getTargetTriple());
+#else
+        module->setTargetTriple(targetMachine->getTargetTriple().str());
+#endif
+    } else if (!targetTripleStr.empty()) {
+#if defined(LLVM_VERSION_MAJOR) && LLVM_VERSION_MAJOR >= 21
+        module->setTargetTriple(llvm::Triple(targetTripleStr));
+#else
+        module->setTargetTriple(targetTripleStr);
+#endif
+    }
+
+    diBuilder.reset();
+    diCompileUnit = nullptr;
+    diMainFile = nullptr;
+    diScopeStack.clear();
+    diTypeCache.clear();
+    debugInfoEnabled = false;
+    debugInfoFinalized = false;
+    nextTypeIdCounter = 1;
+    canonicalTypeIds.clear();
+    staticCounter.clear();
+    formatStrings.clear();
+    stringLiteralCache.clear();
+    localStackAllocas.clear();
+    clearDecayedArrayState();
+    evalAddressCache.clear();
+
+    if (!program) {
+        reportErrorAt("C000", "Null program AST passed to CodeGen::generate", Span{});
+        return;
+    }
+
+    program->accept(*this);
+}
+
+bool CodeGen::hasErrors() const noexcept {
+    for (const auto& d : diagnostics) {
+        if (d.severity == CodeGenSeverity::Error) {
+            return true;
         }
     }
-    for (const auto& sym : importedSymbols) {
-        if (seen.insert(sym).second) {
-            names.push_back(sym);
+    return false;
+}
+
+bool CodeGen::hasWarnings() const noexcept {
+    for (const auto& d : diagnostics) {
+        if (d.severity == CodeGenSeverity::Warning) {
+            return true;
         }
     }
-    return names;
+    return false;
 }
 
-void CodeGen::recordDiag(CodeGenDiagnostic diag) {
-    diagnostics_.push_back(std::move(diag));
+const std::vector<std::string>& CodeGen::getErrors() const {
+    if (!legacyErrorsDirty) {
+        return cachedLegacyErrors;
+    }
+    cachedLegacyErrors.clear();
+    for (const auto& d : diagnostics) {
+        if (d.severity == CodeGenSeverity::Error) {
+            cachedLegacyErrors.push_back(
+                d.filePath + ":" + std::to_string(d.line) + ":" + std::to_string(d.column) +
+                ": [" + d.stage + ":" + d.code + "] " + d.message
+            );
+        }
+    }
+    legacyErrorsDirty = false;
+    return cachedLegacyErrors;
 }
 
-std::string CodeGen::applyModulePrefix(const std::string& name) const {
-    if (name.empty() || currentModulePrefix.empty()) {
-        return name;
+void CodeGen::reportErrorAt(
+    const std::string& code,
+    const std::string& msg,
+    const Span& span,
+    const std::string& suggestion,
+    const std::string& note,
+    const std::string& help
+) {
+    if (speculativeMode) return;
+    const Span& s = span.isValid() ? span : currentSpan;
+    const uint32_t line = (s.isValid() && s.start.line > 0u) ? s.start.line : 1u;
+    const uint32_t col = (s.isValid() && s.start.column > 0u) ? s.start.column : 1u;
+    const uint32_t len = (s.isValid() && s.end.offset > s.start.offset) ? (s.end.offset - s.start.offset) : 1u;
+
+    CodeGenDiagnostic d = CodeGenDiag::makeStageDiagnostic(
+        code, "codegen", msg, sourceFileName, line, col, len,
+        CodeGenSeverity::Error, suggestion, note, help, sourceText
+    );
+    bool dup = false;
+    const std::size_t n = diagnostics.size();
+    for (std::size_t k = n; k > 0 && k + 8 > n; --k) {
+        const auto& e = diagnostics[k - 1];
+        if (e.code == d.code && e.line == d.line && e.column == d.column && e.message == d.message) { dup = true; break; }
     }
-    const std::string prefixWithSep = currentModulePrefix + "__";
-    if (name.rfind(prefixWithSep, 0) == 0) {
-        return name;
-    }
-    return prefixWithSep + name;
+    if (!dup) diagnostics.push_back(std::move(d));
+    legacyErrorsDirty = true;
 }
 
-std::string CodeGen::getFunctionSymbolName(const std::string& name) const {
-    if (name == "main") {
-        return "main";
+void CodeGen::reportWarningAt(
+    const std::string& code,
+    const std::string& msg,
+    const Span& span,
+    const std::string& suggestion,
+    const std::string& note,
+    const std::string& help
+) {
+    if (speculativeMode) return;
+    const Span& s = span.isValid() ? span : currentSpan;
+    const uint32_t line = (s.isValid() && s.start.line > 0u) ? s.start.line : 1u;
+    const uint32_t col = (s.isValid() && s.start.column > 0u) ? s.start.column : 1u;
+    const uint32_t len = (s.isValid() && s.end.offset > s.start.offset) ? (s.end.offset - s.start.offset) : 1u;
+
+    CodeGenDiagnostic d = CodeGenDiag::makeStageDiagnostic(
+        code, "codegen", msg, sourceFileName, line, col, len,
+        CodeGenSeverity::Warning, suggestion, note, help, sourceText
+    );
+    bool dup = false;
+    const std::size_t n = diagnostics.size();
+    for (std::size_t k = n; k > 0 && k + 8 > n; --k) {
+        const auto& e = diagnostics[k - 1];
+        if (e.code == d.code && e.line == d.line && e.column == d.column && e.message == d.message) { dup = true; break; }
     }
-    return applyModulePrefix(name);
+    if (!dup) diagnostics.push_back(std::move(d));
+    legacyErrorsDirty = true;
 }
 
-std::string CodeGen::resolveImportedOrPrefixedName(const std::string& name) const {
-    const auto aliasIt = importedAliases.find(name);
-    if (aliasIt != importedAliases.end()) {
-        return aliasIt->second;
+bool CodeGen::verifyModuleWithDiagnostics(const std::string& phaseLabel) {
+    if (!module) {
+        reportErrorAt("C000", "Null LLVM module during " + phaseLabel, Span{});
+        return false;
     }
-    if (!currentModulePrefix.empty()) {
-        return applyModulePrefix(name);
+    if (hasErrors()) {
+        return false;
     }
-    return name;
+    std::string verifyErr;
+    llvm::raw_string_ostream rso(verifyErr);
+    if (llvm::verifyModule(*module, &rso)) {
+        rso.flush();
+        reportErrorAt("C000", "LLVM module verification failed (" + phaseLabel + "): " + verifyErr, Span{});
+        return false;
+    }
+    return true;
 }
 
-void CodeGen::initPrintHelpers() {
-    printfFunction = getPrintfFunction();
-    intFormat = builder->CreateGlobalStringPtr("%d\n", "intFormat", 0, module.get());
-    uintFormat = builder->CreateGlobalStringPtr("%u\n", "uintFormat", 0, module.get());
-    i64Format = builder->CreateGlobalStringPtr("%lld\n", "i64Format", 0, module.get());
-    u64Format = builder->CreateGlobalStringPtr("%llu\n", "u64Format", 0, module.get());
-    floatFormat = builder->CreateGlobalStringPtr("%f\n", "floatFormat", 0, module.get());
-    ptrFormat = builder->CreateGlobalStringPtr("%p\n", "ptrFormat", 0, module.get());
-    stringFormat = builder->CreateGlobalStringPtr("%s\n", "stringFormat", 0, module.get());
-    nullString = builder->CreateGlobalStringPtr("(null)", "nullString", 0, module.get());
-    trueString = builder->CreateGlobalStringPtr("true", "trueString", 0, module.get());
-    falseString = builder->CreateGlobalStringPtr("false", "falseString", 0, module.get());
+bool CodeGen::requireInsertBlock(const Span& span, const char* contextName) {
+    if (!builder->GetInsertBlock()) {
+        reportErrorAt(
+            "C000",
+            std::string("Internal codegen error: missing active basic block in ") + contextName,
+            span
+        );
+        return false;
+    }
+    return true;
+}
+
+void CodeGen::initializeDebugInfo(const std::string& filePath, bool isOptimized) {
+    if (!emitDebugInfoFlag) {
+        debugInfoEnabled = false;
+        return;
+    }
+    diBuilder = std::make_unique<llvm::DIBuilder>(*module);
+    debugInfoFinalized = false;
+    diTypeCache.clear();
+
+    std::string dir = ".";
+    std::string file = filePath.empty() ? "main.stobx" : filePath;
+    const std::size_t slash = file.find_last_of("/\\");
+    if (slash != std::string::npos) {
+        dir = file.substr(0, slash);
+        file = file.substr(slash + 1);
+    }
+
+    diMainFile = diBuilder->createFile(file, dir);
+    diCompileUnit = diBuilder->createCompileUnit(
+        llvm::dwarf::DW_LANG_C,
+        diMainFile,
+        "stobx compiler",
+        isOptimized,
+        "",
+        0
+    );
+    diScopeStack.clear();
+    diScopeStack.push_back(diCompileUnit);
+    debugInfoEnabled = true;
+
+    module->addModuleFlag(llvm::Module::Warning, "Debug Info Version", llvm::DEBUG_METADATA_VERSION);
+    module->addModuleFlag(llvm::Module::Warning, "Dwarf Version", 4);
+}
+
+void CodeGen::finalizeDebugInfo() {
+    if (diBuilder && !debugInfoFinalized) {
+        diBuilder->finalize();
+        debugInfoFinalized = true;
+    }
+}
+
+llvm::DIScope* CodeGen::currentDIScope() const noexcept {
+    if (!diScopeStack.empty()) {
+        return diScopeStack.back();
+    }
+    if (currentFunction && currentFunction->getSubprogram()) {
+        return currentFunction->getSubprogram();
+    }
+    return diMainFile;
+}
+
+void CodeGen::setDebugLocation(const Span& span) {
+    if (!debugInfoEnabled || !diBuilder || !currentFunction || !currentFunction->getSubprogram()) {
+        return;
+    }
+    const uint32_t line = (span.isValid() && span.start.line > 0u) ? span.start.line : 1u;
+    const uint32_t col = (span.isValid() && span.start.column > 0u) ? span.start.column : 1u;
+    setDebugLocation(line, col);
+}
+
+void CodeGen::setDebugLocation(uint32_t line, uint32_t column) {
+    if (!debugInfoEnabled || !diBuilder || !currentFunction || !currentFunction->getSubprogram()) {
+        return;
+    }
+    llvm::DIScope* scope = currentDIScope();
+    if (!scope || llvm::isa<llvm::DICompileUnit>(scope)) {
+        return;
+    }
+    llvm::DILocation* loc = llvm::DILocation::get(context, line > 0 ? line : 1u, column > 0 ? column : 1u, scope);
+    builder->SetCurrentDebugLocation(loc);
+}
+
+llvm::DIType* CodeGen::getDebugType(const TypeInfo& ty) {
+    if (!debugInfoEnabled || !diBuilder) {
+        return nullptr;
+    }
+    if (ty.kind == TypeInfo::Kind::Void && ty.pointerDepth == 0 && !ty.isArray) {
+        return nullptr;
+    }
+
+    const unsigned ptrBits = getIntPtrType()->getBitWidth();
+    const std::string cacheKey = fullTypeCacheKey(ty);
+    auto cached = diTypeCache.find(cacheKey);
+    if (cached != diTypeCache.end() && cached->second) {
+        return cached->second;
+    }
+
+    if (ty.isPointer()) {
+        llvm::DIType* placeholder = diBuilder->createBasicType("ptr", ptrBits, llvm::dwarf::DW_ATE_unsigned);
+        diTypeCache[cacheKey] = placeholder;
+        TypeInfo inner = ty.derefOnce();
+        llvm::DIType* pointeeDI = nullptr;
+        if (!(inner.kind == TypeInfo::Kind::Void && inner.pointerDepth == 0 && !inner.isArray)) {
+            pointeeDI = getDebugType(inner);
+        }
+        llvm::DIType* fullPtrDI = diBuilder->createPointerType(pointeeDI, ptrBits);
+        diTypeCache[cacheKey] = fullPtrDI ? fullPtrDI : placeholder;
+        return diTypeCache[cacheKey];
+    }
+
+    if (ty.isArray && ty.elementType) {
+        const uint64_t count = ty.hasArraySize ? ty.arraySize : 1ULL;
+        const uint64_t elemBits = module->getDataLayout().getTypeSizeInBits(resolveLLVMType(*ty.elementType));
+        llvm::DIType* placeholder = diBuilder->createBasicType("array", count * elemBits, llvm::dwarf::DW_ATE_unsigned);
+        diTypeCache[cacheKey] = placeholder;
+        llvm::DIType* elemDI = getDebugType(*ty.elementType);
+        auto subrange = diBuilder->getOrCreateSubrange(0, static_cast<int64_t>(count));
+        llvm::DINodeArray elems = diBuilder->getOrCreateArray({subrange});
+        const uint32_t elemAlign = static_cast<uint32_t>(
+            module->getDataLayout().getABITypeAlign(resolveLLVMType(*ty.elementType)).value() * 8);
+        llvm::DIType* fullArrDI = diBuilder->createArrayType(count * elemBits, elemAlign, elemDI, elems);
+        diTypeCache[cacheKey] = fullArrDI ? fullArrDI : placeholder;
+        return diTypeCache[cacheKey];
+    }
+
+    if (ty.kind == TypeInfo::Kind::Bool) {
+        llvm::DIType* d = diBuilder->createBasicType("bool", 1, llvm::dwarf::DW_ATE_boolean);
+        diTypeCache[cacheKey] = d;
+        return d;
+    }
+    if (ty.kind == TypeInfo::Kind::Char) {
+        llvm::DIType* d = diBuilder->createBasicType("char", 8, llvm::dwarf::DW_ATE_unsigned_char);
+        diTypeCache[cacheKey] = d;
+        return d;
+    }
+    if (ty.kind == TypeInfo::Kind::String) {
+        llvm::DIType* d = diBuilder->createPointerType(
+            diBuilder->createBasicType("char", 8, llvm::dwarf::DW_ATE_signed_char),
+            ptrBits
+        );
+        diTypeCache[cacheKey] = d;
+        return d;
+    }
+    if (ty.kind == TypeInfo::Kind::SignedInt) {
+        const unsigned bw = ty.bitWidth ? ty.bitWidth : ptrBits;
+        llvm::DIType* d = diBuilder->createBasicType(ty.name.empty() ? "isize" : ty.name, bw, llvm::dwarf::DW_ATE_signed);
+        diTypeCache[cacheKey] = d;
+        return d;
+    }
+    if (ty.kind == TypeInfo::Kind::UnsignedInt || ty.kind == TypeInfo::Kind::Enum) {
+        const unsigned bw = ty.bitWidth ? ty.bitWidth : ptrBits;
+        llvm::DIType* d = diBuilder->createBasicType(ty.name.empty() ? "usize" : ty.name, bw, llvm::dwarf::DW_ATE_unsigned);
+        diTypeCache[cacheKey] = d;
+        return d;
+    }
+    if (ty.kind == TypeInfo::Kind::Float) {
+        const unsigned bw = ty.bitWidth ? ty.bitWidth : 64;
+        llvm::DIType* d = diBuilder->createBasicType(ty.name.empty() ? "f64" : ty.name, bw, llvm::dwarf::DW_ATE_float);
+        diTypeCache[cacheKey] = d;
+        return d;
+    }
+
+    if (ty.kind == TypeInfo::Kind::Struct || ty.kind == TypeInfo::Kind::Union) {
+        const StructLayoutInfo* sl = findStructLayout(ty.name);
+        if (sl && sl->bodyFinalized && sl->llvmStructType) {
+            const llvm::DataLayout& dl = module->getDataLayout();
+            const uint64_t sizeBits = dl.getTypeSizeInBits(sl->llvmStructType);
+            const uint32_t alignBits = static_cast<uint32_t>(dl.getABITypeAlign(sl->llvmStructType).value() * 8);
+            const llvm::dwarf::Tag tag = sl->isUnion ? llvm::dwarf::DW_TAG_union_type : llvm::dwarf::DW_TAG_structure_type;
+
+            llvm::DICompositeType* fwd = diBuilder->createReplaceableCompositeType(
+                tag, sl->name, diMainFile, diMainFile, 1, 0, sizeBits, alignBits, llvm::DINode::FlagZero
+            );
+            diTypeCache[cacheKey] = fwd;
+
+            std::vector<llvm::Metadata*> memberNodes;
+            const llvm::StructLayout* llvmSL = sl->isUnion ? nullptr : dl.getStructLayout(sl->llvmStructType);
+            for (std::size_t i = 0; i < sl->fieldNames.size() && i < sl->fieldTypes.size(); ++i) {
+                llvm::Type* fLLVM = resolveLLVMType(sl->fieldTypes[i]);
+                const uint64_t fBits = dl.getTypeSizeInBits(fLLVM);
+                const uint32_t fAlign = static_cast<uint32_t>(dl.getABITypeAlign(fLLVM).value() * 8);
+                const uint64_t offsetBits = sl->isUnion ? 0ULL : llvmSL->getElementOffsetInBits(static_cast<unsigned>(i)) ;
+                llvm::DIType* fDI = getDebugType(sl->fieldTypes[i]);
+                if (!fDI) fDI = diBuilder->createBasicType("isize", ptrBits, llvm::dwarf::DW_ATE_signed);
+                memberNodes.push_back(diBuilder->createMemberType(
+                    diMainFile, sl->fieldNames[i], diMainFile, 1, fBits, fAlign, offsetBits, llvm::DINode::FlagZero, fDI
+                ));
+            }
+            llvm::DINodeArray elements = diBuilder->getOrCreateArray(memberNodes);
+            llvm::DIType* finalComp = sl->isUnion
+                ? diBuilder->createUnionType(diMainFile, sl->name, diMainFile, 1, sizeBits, alignBits, llvm::DINode::FlagZero, elements)
+                : diBuilder->createStructType(diMainFile, sl->name, diMainFile, 1, sizeBits, alignBits, llvm::DINode::FlagZero, nullptr, elements);
+
+            diTypeCache[cacheKey] = finalComp;
+            diBuilder->replaceTemporary(llvm::TempMDNode(fwd), finalComp);
+            return finalComp;
+        }
+    }
+
+    llvm::DIType* fallback = diBuilder->createBasicType(ty.name.empty() ? "isize" : ty.name, ptrBits, llvm::dwarf::DW_ATE_signed);
+    diTypeCache[cacheKey] = fallback;
+    return fallback;
+}
+
+void CodeGen::emitVariableDebugInfo(
+    VarBinding& binding,
+    const std::string& name,
+    uint32_t line,
+    uint32_t column,
+    bool isParam,
+    unsigned argNo
+) {
+    if (!debugInfoEnabled || !diBuilder || !binding.pointer || !currentFunction || !currentFunction->getSubprogram()) {
+        return;
+    }
+    if (!builder->GetInsertBlock() || blockHasTerminator(builder->GetInsertBlock())) {
+        return;
+    }
+    llvm::DIScope* scope = currentDIScope();
+    if (!scope || llvm::isa<llvm::DICompileUnit>(scope)) {
+        return;
+    }
+    llvm::DIType* diTy = getDebugType(binding.typeInfo);
+    if (!diTy) {
+        diTy = diBuilder->createBasicType("isize", getIntPtrType()->getBitWidth(), llvm::dwarf::DW_ATE_signed);
+    }
+    llvm::DILocalVariable* var = isParam
+        ? diBuilder->createParameterVariable(scope, name, argNo, diMainFile, line > 0 ? line : 1u, diTy, true)
+        : diBuilder->createAutoVariable(scope, name, diMainFile, line > 0 ? line : 1u, diTy, true);
+    binding.debugVar = var;
+
+    llvm::DILocation* loc = llvm::DILocation::get(
+        context, line > 0 ? line : 1u, column > 0 ? column : 1u, scope
+    );
+    diBuilder->insertDeclare(
+        binding.pointer, var, diBuilder->createExpression(), loc, builder->GetInsertBlock()
+    );
 }
 
 void CodeGen::pushScope() {
     scopes.emplace_back();
+    scopeDecayedArrayKeys.emplace_back();
+    if (debugInfoEnabled && diBuilder && currentFunction && currentFunction->getSubprogram()) {
+        llvm::DIScope* parent = currentDIScope();
+        if (parent && !llvm::isa<llvm::DICompileUnit>(parent)) {
+            uint32_t line = currentSpan.isValid() && currentSpan.start.line > 0 ? currentSpan.start.line : 1u;
+            uint32_t col = currentSpan.isValid() && currentSpan.start.column > 0 ? currentSpan.start.column : 1u;
+            llvm::DILexicalBlock* lb = diBuilder->createLexicalBlock(parent, diMainFile, line, col);
+            diScopeStack.push_back(lb);
+        }
+    }
 }
 
 void CodeGen::popScope() {
+    if (!scopeDecayedArrayKeys.empty()) {
+        for (const llvm::Value* keyPtr : scopeDecayedArrayKeys.back()) {
+            invalidateDecayedArrayEntry(keyPtr);
+        }
+        scopeDecayedArrayKeys.pop_back();
+    }
     if (!scopes.empty()) {
         scopes.pop_back();
     }
+    if (debugInfoEnabled && diScopeStack.size() > 1 && llvm::isa<llvm::DILexicalBlock>(diScopeStack.back())) {
+        diScopeStack.pop_back();
+    }
 }
 
-bool CodeGen::declareInCurrentScope(const std::string& name, VariableInfo info) {
+bool CodeGen::declareVariable(const std::string& name, VarBinding binding, const std::string& globalKey) {
     if (scopes.empty()) {
-        pushScope();
+        scopes.emplace_back();
     }
-    auto& current = scopes.back();
-    if (current.count(name)) {
+    const std::string key = (scopes.size() == 1 && !globalKey.empty()) ? globalKey : name;
+    auto& top = scopes.back();
+    if (top.count(key) != 0) {
+        reportErrorAt("C013", "Duplicate declaration of '" + name + "' in the same scope", currentSpan);
         return false;
     }
-    current.emplace(name, std::move(info));
+    if (binding.pointer) {
+        invalidateDecayedArrayEntry(binding.pointer);
+    }
+    top.emplace(key, std::move(binding));
     return true;
 }
 
-CodeGen::VariableInfo* CodeGen::findVariable(const std::string& name) noexcept {
-    for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
-        auto found = it->find(name);
-        if (found != it->end()) {
+CodeGen::VarBinding* CodeGen::lookupVariable(const std::string& name) {
+    for (std::size_t i = scopes.size(); i > 1; --i) {
+        auto& sc = scopes[i - 1];
+        const auto found = sc.find(name);
+        if (found != sc.end()) {
             return &found->second;
         }
     }
-    if (!currentModulePrefix.empty()) {
-        const std::string prefixed = applyModulePrefix(name);
-        for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
-            auto found = it->find(prefixed);
-            if (found != it->end()) {
-                return &found->second;
+    if (!scopes.empty()) {
+        auto& globalSc = scopes[0];
+        if (!currentModulePrefix.empty()) {
+            const std::string prefixed = applyModulePrefix(name);
+            const auto foundPref = globalSc.find(prefixed);
+            if (foundPref != globalSc.end()) {
+                return &foundPref->second;
             }
+        }
+        const auto foundRaw = globalSc.find(name);
+        if (foundRaw != globalSc.end()) {
+            return &foundRaw->second;
         }
     }
     return nullptr;
 }
 
-const CodeGen::VariableInfo* CodeGen::findVariable(const std::string& name) const noexcept {
-    for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
-        auto found = it->find(name);
-        if (found != it->end()) {
-            return &found->second;
+llvm::Type* CodeGen::getVoidType() { return llvm::Type::getVoidTy(context); }
+llvm::Type* CodeGen::getBoolType() { return llvm::Type::getInt1Ty(context); }
+llvm::Type* CodeGen::getCharType() { return llvm::Type::getInt8Ty(context); }
+llvm::Type* CodeGen::getInt8Type() { return llvm::Type::getInt8Ty(context); }
+llvm::Type* CodeGen::getInt16Type() { return llvm::Type::getInt16Ty(context); }
+llvm::Type* CodeGen::getInt32Type() { return llvm::Type::getInt32Ty(context); }
+llvm::Type* CodeGen::getInt64Type() { return llvm::Type::getInt64Ty(context); }
+llvm::IntegerType* CodeGen::getIntPtrType() {
+    if (module) {
+        return module->getDataLayout().getIntPtrType(context, 0);
+    }
+    return llvm::Type::getInt64Ty(context);
+}
+llvm::Type* CodeGen::getFloatType() { return llvm::Type::getFloatTy(context); }
+llvm::Type* CodeGen::getDoubleType() { return llvm::Type::getDoubleTy(context); }
+llvm::Type* CodeGen::getStringType() { return llvm::PointerType::get(context, 0); }
+llvm::PointerType* CodeGen::getPtrType(llvm::Type*) { return llvm::PointerType::get(context, 0); }
+
+bool CodeGen::isBuiltinTypeName(const std::string& typeName) const {
+    static const std::unordered_set<std::string> kBuiltins = {
+        "", "void",
+        "bool", "i1", "u1",
+        "char",
+        "string", "str",
+        "i8", "i16", "i32", "i64", "isize",
+        "u8", "u16", "u32", "u64", "usize",
+        "f32", "f64"
+    };
+    return kBuiltins.count(typeName) != 0;
+}
+
+stobx::TypeSpec CodeGen::expandTypeAlias(const TypeSpec& spec, std::unordered_set<std::string>& visited, const Span& span, int depth) {
+    if (depth >= kMaxTypeAliasDepth) {
+        reportErrorAt("C016", "Type alias expansion depth exceeded (possible cycle)", span);
+        TypeSpec err;
+        err.name = "<error>";
+        return err;
+    }
+    if (spec.isFunctionType || spec.name.empty()) {
+        return spec;
+    }
+    std::string key;
+    auto it = typeAliases.end();
+    if (!currentModulePrefix.empty()) {
+        const std::string pref = applyModulePrefix(spec.name);
+        auto prefIt = typeAliases.find(pref);
+        if (prefIt != typeAliases.end()) {
+            key = pref;
+            it = prefIt;
         }
     }
-    if (!currentModulePrefix.empty()) {
-        const std::string prefixed = applyModulePrefix(name);
-        for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
-            auto found = it->find(prefixed);
-            if (found != it->end()) {
-                return &found->second;
+    if (it == typeAliases.end()) {
+        key = spec.name;
+        it = typeAliases.find(key);
+    }
+    if (it == typeAliases.end()) {
+        return spec;
+    }
+    if (visited.count(key) != 0) {
+        reportErrorAt("C016", "Cyclic type alias involving '" + spec.name + "'", span);
+        TypeSpec err;
+        err.name = "<error>";
+        return err;
+    }
+    visited.insert(key);
+    TypeSpec expanded = expandTypeAlias(it->second, visited, span, depth + 1);
+    visited.erase(key);
+
+    expanded.pointerDepth += spec.pointerDepth;
+    expanded.isMutable = expanded.isMutable || spec.isMutable;
+    return expanded;
+}
+
+CodeGen::TypeInfo CodeGen::makeBuiltinTypeInfo(const std::string& typeName, const Span& span) {
+    TypeInfo info;
+    info.name = typeName;
+    const unsigned ptrBits = getIntPtrType()->getBitWidth();
+    if (typeName.empty() || typeName == "void") {
+        info.kind = TypeInfo::Kind::Void;
+        info.name = "void";
+        info.bitWidth = 0;
+    } else if (typeName == "fn" || typeName == "<error>") {
+        info.kind = (typeName == "fn") ? TypeInfo::Kind::Function : TypeInfo::Kind::Void;
+        info.bitWidth = 0;
+    } else if (typeName == "bool" || typeName == "i1") {
+        info.kind = TypeInfo::Kind::Bool;
+        info.bitWidth = 1;
+    } else if (typeName == "u1") {
+        info.kind = TypeInfo::Kind::UnsignedInt;
+        info.bitWidth = 1;
+    } else if (typeName == "char") {
+        info.kind = TypeInfo::Kind::Char;
+        info.bitWidth = 8;
+    } else if (typeName == "string" || typeName == "str") {
+        info.kind = TypeInfo::Kind::String;
+        info.name = "string";
+        info.bitWidth = ptrBits;
+    } else if (typeName == "i8") {
+        info.kind = TypeInfo::Kind::SignedInt;
+        info.bitWidth = 8;
+    } else if (typeName == "i16") {
+        info.kind = TypeInfo::Kind::SignedInt;
+        info.bitWidth = 16;
+    } else if (typeName == "i32") {
+        info.kind = TypeInfo::Kind::SignedInt;
+        info.bitWidth = 32;
+    } else if (typeName == "i64") {
+        info.kind = TypeInfo::Kind::SignedInt;
+        info.bitWidth = 64;
+    } else if (typeName == "isize") {
+        info.kind = TypeInfo::Kind::SignedInt;
+        info.bitWidth = ptrBits;
+    } else if (typeName == "u8") {
+        info.kind = TypeInfo::Kind::UnsignedInt;
+        info.bitWidth = 8;
+    } else if (typeName == "u16") {
+        info.kind = TypeInfo::Kind::UnsignedInt;
+        info.bitWidth = 16;
+    } else if (typeName == "u32") {
+        info.kind = TypeInfo::Kind::UnsignedInt;
+        info.bitWidth = 32;
+    } else if (typeName == "u64") {
+        info.kind = TypeInfo::Kind::UnsignedInt;
+        info.bitWidth = 64;
+    } else if (typeName == "usize") {
+        info.kind = TypeInfo::Kind::UnsignedInt;
+        info.bitWidth = ptrBits;
+    } else if (typeName == "f32") {
+        info.kind = TypeInfo::Kind::Float;
+        info.bitWidth = 32;
+    } else if (typeName == "f64") {
+        info.kind = TypeInfo::Kind::Float;
+        info.bitWidth = 64;
+    } else {
+        const std::string pref = applyModulePrefix(typeName);
+        if (const auto* sl = findStructLayout(typeName)) {
+            info.name = sl->name;
+            info.kind = sl->isUnion ? TypeInfo::Kind::Union : TypeInfo::Kind::Struct;
+            info.id = sl->typeId;
+        } else if (!currentModulePrefix.empty() && enumValues.count(pref)) {
+            info.name = pref;
+            info.kind = TypeInfo::Kind::Enum;
+            info.bitWidth = 32;
+            if (enumTypeIds.count(pref)) info.id = enumTypeIds.at(pref);
+        } else if (enumValues.count(typeName)) {
+            info.name = typeName;
+            info.kind = TypeInfo::Kind::Enum;
+            info.bitWidth = 32;
+            if (enumTypeIds.count(typeName)) info.id = enumTypeIds.at(typeName);
+        } else if (enumValueAliases.count(typeName)) {
+            info.name = enumValueAliases.at(typeName);
+            info.kind = TypeInfo::Kind::Enum;
+            info.bitWidth = 32;
+            if (enumTypeIds.count(info.name)) info.id = enumTypeIds.at(info.name);
+        } else {
+            info.name = typeName;
+            info.kind = TypeInfo::Kind::Struct;
+            if (strictTypeCheckPhase) {
+                reportErrorAt("C004", "Unknown type '" + typeName + "'", span);
             }
         }
     }
-    return nullptr;
+    if (!info.id.isValid()) {
+        info.id = assignTypeId(info);
+    }
+    return info;
 }
 
-void CodeGen::createDeadContinuationBlock(llvm::Function* fn, const char* name) {
-    if (!fn) {
-        return;
+CodeGen::TypeInfo CodeGen::resolveTypeSpec(const TypeSpec& spec, const std::string& fallbackName, const Span& span, int depth) {
+    if (depth >= kMaxTypeAliasDepth) {
+        reportErrorAt("C016", "Type resolution depth exceeded (possible recursive type alias)", span);
+        return makeBuiltinTypeInfo("i64", span);
     }
-    llvm::BasicBlock* deadBlock = llvm::BasicBlock::Create(*context, name, fn);
-    builder->SetInsertPoint(deadBlock);
-}
-
-void CodeGen::terminateUnfinishedBlocks(llvm::Function* fn) {
-    if (!fn) {
-        return;
-    }
-
-    const auto savedIP = builder->saveIP();
-    for (llvm::BasicBlock& bb : *fn) {
-        if (!bb.getTerminator()) {
-            builder->SetInsertPoint(&bb);
-            builder->CreateUnreachable();
+    std::unordered_set<std::string> visited;
+    TypeSpec expanded = expandTypeAlias(spec, visited, span, depth);
+    if (expanded.isFunctionType) {
+        TypeInfo fnInfo;
+        fnInfo.kind = TypeInfo::Kind::Function;
+        fnInfo.name = "fn";
+        fnInfo.pointerDepth = 1;
+        fnInfo.isMutable = expanded.isMutable;
+        fnInfo.hasFnSignature = true;
+        fnInfo.fnIsVariadic = false;
+        if (expanded.fnReturn) {
+            fnInfo.fnReturnType = std::make_shared<TypeInfo>(
+                resolveTypeSpec(*expanded.fnReturn, "void", span, depth + 1)
+            );
+        } else {
+            fnInfo.fnReturnType = std::make_shared<TypeInfo>(makeBuiltinTypeInfo("void", span));
         }
-    }
-    if (savedIP.isSet()) {
-        builder->restoreIP(savedIP);
-    }
-}
-
-void CodeGen::verifyCurrentModule() {
-    std::string verifyErr;
-    llvm::raw_string_ostream verifyStream(verifyErr);
-    if (llvm::verifyModule(*module, &verifyStream)) {
-        throw std::runtime_error("LLVM module verification failed:\n" + verifyErr);
-    }
-}
-
-bool CodeGen::isFloatTypeName(const std::string& typeName) noexcept {
-    return typeName == "f32" || typeName == "f64";
-}
-
-bool CodeGen::isSignedIntTypeName(const std::string& typeName) noexcept {
-    return typeName == "i1" ||
-           typeName == "i8" ||
-           typeName == "i16" ||
-           typeName == "i32" ||
-           typeName == "i64";
-}
-
-bool CodeGen::isUnsignedIntTypeName(const std::string& typeName) noexcept {
-    return typeName == "u1" ||
-           typeName == "u8" ||
-           typeName == "u16" ||
-           typeName == "u32" ||
-           typeName == "u64";
-}
-
-bool CodeGen::isStringTypeName(const std::string& typeName) noexcept {
-    return typeName == "string" || typeName == "str";
-}
-
-bool CodeGen::isPointerTypeName(const std::string& typeName) noexcept {
-    return !typeName.empty() && typeName.front() == '*';
-}
-
-std::string CodeGen::stripPointerPrefix(const std::string& typeName, int* outDepth) {
-    int depth = 0;
-    while (depth < static_cast<int>(typeName.size()) && typeName[depth] == '*') {
-        ++depth;
-    }
-    if (outDepth) {
-        *outDepth = depth;
-    }
-    return typeName.substr(static_cast<std::size_t>(depth));
-}
-
-std::string CodeGen::inferPointeeTypeName(const std::string& typeName) {
-    if (isPointerTypeName(typeName)) {
-        return typeName.substr(1);
-    }
-    if (isStringTypeName(typeName)) {
-        return "char";
-    }
-    if (!typeName.empty() && typeName.front() == '[' && typeName.back() == ']') {
-        return typeName.substr(1, typeName.size() - 2);
-    }
-    return "i64";
-}
-
-std::string CodeGen::resolveTypeName(const TypeSpec& spec, std::string_view fallback) const {
-    std::string base = !spec.name.empty()
-        ? spec.name
-        : (!fallback.empty() ? std::string(fallback) : std::string("i64"));
-
-    const auto aliasIt = importedAliases.find(base);
-    if (aliasIt != importedAliases.end()) {
-        base = aliasIt->second;
-    } else if (!currentModulePrefix.empty() &&
-               base != "void" && base != "bool" && base != "char" &&
-               base != "string" && base != "str" &&
-               base != "f32" && base != "f64" &&
-               !isSignedIntTypeName(base) && !isUnsignedIntTypeName(base)) {
-        base = applyModulePrefix(base);
+        for (const auto& pSpec : expanded.fnParams) {
+            fnInfo.fnParamTypes.push_back(resolveTypeSpec(pSpec, "i64", span, depth + 1));
+        }
+        fnInfo.id = assignTypeId(fnInfo);
+        return fnInfo;
     }
 
-    if (spec.elementType) {
-        const std::string elem = resolveTypeName(*spec.elementType, "i64");
-        base = "[" + elem + "]";
+    TypeInfo base;
+    if (expanded.elementType) {
+        if (!expanded.hasArraySize) {
+            reportErrorAt("C011", "Unsized array type '[T]' is not allowed; specify a fixed size like '[T; N]'", span);
+        }
+        TypeInfo elem = resolveTypeSpec(*expanded.elementType, "i64", span, depth + 1);
+        uint64_t count = expanded.hasArraySize ? expanded.arraySize : 1ULL;
+        if (expanded.hasArraySize && count == 0) {
+            reportErrorAt("C011", "Array size must be greater than zero", span);
+            count = 1ULL;
+        }
+        base.kind = TypeInfo::Kind::Array;
+        base.name = elem.toString();
+        base.isArray = true;
+        base.hasArraySize = expanded.hasArraySize;
+        base.arraySize = count;
+        base.isMutable = expanded.isMutable;
+        base.elementType = std::make_shared<TypeInfo>(std::move(elem));
+        base.id = assignTypeId(base);
+        validateArrayAllocationSize(base, false, span);
+    } else {
+        const std::string chosen = !expanded.name.empty()
+            ? expanded.name
+            : (!fallbackName.empty() ? fallbackName : std::string("i64"));
+
+                    auto gIt = activeGenericBindings.find(chosen);
+        if (gIt != activeGenericBindings.end()) {
+            base = gIt->second;
+            if (expanded.isMutable) base.isMutable = true;
+        } else {
+            base = makeBuiltinTypeInfo(chosen, span);
+            base.isMutable = expanded.isMutable;
+        }
+
     }
 
-    if (spec.pointerDepth > 0) {
-        base = std::string(spec.pointerDepth, '*') + base;
+    for (int i = 0; i < expanded.pointerDepth; ++i) {
+        base = base.pointerTo(expanded.isMutable);
+        base.id = assignTypeId(base);
     }
-
     return base;
 }
 
-std::string CodeGen::inferTypeNameFromLLVMType(
-    llvm::Type* ty,
-    bool preferUnsigned,
-    bool isString
+llvm::Type* CodeGen::resolveLLVMType(const TypeInfo& info) {
+    if (info.isPointer()) {
+        return getPtrType();
+    }
+    if (info.isArray) {
+        llvm::Type* elemTy = info.elementType
+            ? resolveLLVMType(*info.elementType)
+            : resolveLLVMType(makeBuiltinTypeInfo(info.name));
+        if (!elemTy || elemTy->isVoidTy()) {
+            elemTy = getInt8Type();
+        }
+        const uint64_t count = info.hasArraySize ? info.arraySize : 1ULL;
+        return llvm::ArrayType::get(elemTy, count);
+    }
+    switch (info.kind) {
+        case TypeInfo::Kind::Void: return getVoidType();
+        case TypeInfo::Kind::Bool: return getBoolType();
+        case TypeInfo::Kind::Char: return getCharType();
+        case TypeInfo::Kind::SignedInt:
+        case TypeInfo::Kind::UnsignedInt:
+            switch (info.bitWidth) {
+                case 1: return getBoolType();
+                case 8: return getInt8Type();
+                case 16: return getInt16Type();
+                case 32: return getInt32Type();
+                case 64: return getInt64Type();
+                default: return getIntPtrType();
+            }
+        case TypeInfo::Kind::Float:
+            return (info.bitWidth == 32) ? getFloatType() : getDoubleType();
+        case TypeInfo::Kind::String:
+        case TypeInfo::Kind::Pointer:
+        case TypeInfo::Kind::Function:
+            return getPtrType();
+        case TypeInfo::Kind::Enum:
+            return getInt32Type();
+        case TypeInfo::Kind::Struct:
+        case TypeInfo::Kind::Union: {
+            if (StructLayoutInfo* sl = findStructLayout(info.name)) {
+                if (sl->llvmStructType) {
+                    return sl->llvmStructType;
+                }
+            }
+            return getPtrType();
+        }
+    }
+    return getIntPtrType();
+}
+
+bool CodeGen::isSignedIntType(const TypeInfo& info) const noexcept {
+    return info.isSignedIntType();
+}
+
+bool CodeGen::isUnsignedIntType(const TypeInfo& info) const noexcept {
+    return info.isUnsignedIntType();
+}
+
+bool CodeGen::isFloatingType(const TypeInfo& info) const noexcept {
+    return info.isFloatType();
+}
+
+bool CodeGen::isNumericType(const TypeInfo& info) const noexcept {
+    return info.isSignedIntType() || info.isUnsignedIntType() || info.isFloatType() ||
+           (info.kind == TypeInfo::Kind::Char && info.pointerDepth == 0 && !info.isArray);
+}
+
+bool CodeGen::arePointerQualifiersCompatible(const TypeInfo& fromPtr, const TypeInfo& toPtr, const Span& span, bool allowExplicitCast) {
+    if (!fromPtr.isPointer() || !toPtr.isPointer()) return true;
+    if (!fromPtr.isMutable && toPtr.isMutable) {
+        if (!allowExplicitCast) {
+            reportErrorAt("C002", "Cannot implicitly convert immutable pointer '" + fromPtr.toString() +
+                          "' to mutable pointer '" + toPtr.toString() + "'", span);
+            return false;
+        }
+        reportWarningAt("W007", "Casting immutable pointer '" + fromPtr.toString() +
+                        "' to mutable pointer '" + toPtr.toString() + "'", span);
+    }
+
+    const std::size_t minInner = std::min(fromPtr.innerMut.size(), toPtr.innerMut.size());
+    for (std::size_t i = 0; i < minInner; ++i) {
+        if (!fromPtr.innerMut[i] && toPtr.innerMut[i]) {
+            if (!allowExplicitCast) {
+                reportErrorAt("C002", "Cannot implicitly drop immutability on nested pointer level in '" +
+                              fromPtr.toString() + "' -> '" + toPtr.toString() + "'", span);
+                return false;
+            }
+            reportWarningAt("W007", "Casting nested immutable pointer level to mutable in '" +
+                            fromPtr.toString() + "' -> '" + toPtr.toString() + "'", span);
+        }
+    }
+
+    const TypeInfo fe = fromPtr.derefOnce();
+    const TypeInfo te = toPtr.derefOnce();
+    const bool fromVoid = fe.kind == TypeInfo::Kind::Void && fe.pointerDepth == 0 && !fe.isArray;
+    const bool toVoid = te.kind == TypeInfo::Kind::Void && te.pointerDepth == 0 && !te.isArray;
+    if (!fromVoid && !toVoid && !sameTypeStructure(fe, te)) {
+        if (!allowExplicitCast) {
+            reportErrorAt("C005", "Cannot implicitly convert pointer of type '" + fromPtr.toString() +
+                          "' to '" + toPtr.toString() + "'; use explicit 'as' cast", span);
+            return false;
+        }
+        reportWarningAt("W007", "Pointer cast between distinct pointee types '" + fromPtr.toString() +
+                        "' and '" + toPtr.toString() + "'", span);
+    }
+    return true;
+}
+
+bool CodeGen::areArrayTypesCompatible(const TypeInfo& dstArr, const TypeInfo& srcArr, const Span& span) {
+    if (!dstArr.isArray || dstArr.pointerDepth != 0 || !srcArr.isArray || srcArr.pointerDepth != 0) {
+        reportErrorAt("C005", "Expected array types for array operation", span);
+        return false;
+    }
+    if (!dstArr.hasArraySize || !srcArr.hasArraySize) {
+        reportErrorAt("C011", "Array size must be statically known for array copy/pass", span);
+        return false;
+    }
+    if (dstArr.arraySize != srcArr.arraySize) {
+        reportErrorAt(
+            "C011",
+            "Array size mismatch: cannot copy/pass [" + (dstArr.elementType ? dstArr.elementType->toString() : dstArr.name) +
+            "; " + std::to_string(srcArr.arraySize) + "] as [" +
+            (dstArr.elementType ? dstArr.elementType->toString() : dstArr.name) + "; " + std::to_string(dstArr.arraySize) + "]",
+            span
+        );
+        return false;
+    }
+    if (dstArr.elementType && srcArr.elementType) {
+        if (dstArr.elementType->isArray && srcArr.elementType->isArray) {
+            return areArrayTypesCompatible(*dstArr.elementType, *srcArr.elementType, span);
+        }
+        if (!sameTypeStructure(*dstArr.elementType, *srcArr.elementType)) {
+            reportErrorAt(
+                "C005",
+                "Array element type mismatch between '" + srcArr.elementType->toString() + "' and '" + dstArr.elementType->toString() + "'",
+                span
+            );
+            return false;
+        }
+    }
+    return true;
+}
+
+bool CodeGen::checkStructForRecursiveValue(
+    const std::string& rootStructName,
+    const TypeInfo& fieldTy,
+    std::unordered_set<std::string>& visited,
+    const Span& span
 ) {
-    if (!ty) {
-        return "i64";
+    if (fieldTy.isPointer()) return false;
+    if (fieldTy.isArray) {
+        if (fieldTy.elementType) {
+            return checkStructForRecursiveValue(rootStructName, *fieldTy.elementType, visited, span);
+        }
+        return false;
     }
-    if (ty->isVoidTy()) {
-        return "void";
+    if (fieldTy.kind == TypeInfo::Kind::Struct || fieldTy.kind == TypeInfo::Kind::Union) {
+        StructLayoutInfo* child = findStructLayout(fieldTy.name);
+        const std::string childCanon = child ? child->name : fieldTy.name;
+        if (childCanon == rootStructName || visited.count(childCanon) != 0
+            || (child && child->finalizing)) {
+            reportErrorAt("C006", "Recursive by-value struct/union '" + rootStructName + "' has infinite layout", span);
+            return true;
+        }
+        if (child && !child->bodyFinalized && !child->finalizing) {
+            visited.insert(childCanon);
+            finalizeStructOrUnionBody(child->name, span);
+            visited.erase(childCanon);
+        }
     }
+    return false;
+}
+
+llvm::Value* CodeGen::createEntryAlloca(llvm::Function* fn, llvm::Type* ty, const std::string& name) {
+    if (!ty || ty->isVoidTy()) {
+        ty = getIntPtrType();
+    }
+    if (!fn || fn->empty()) {
+        if (builder->GetInsertBlock()) {
+            llvm::Value* a = builder->CreateAlloca(ty, nullptr, name);
+            invalidateDecayedArrayEntry(a);
+            localStackAllocas.insert(a);
+            return a;
+        }
+        reportErrorAt("C000", "Cannot create stack allocation '" + name + "' outside of an active function", currentSpan);
+        return llvm::PoisonValue::get(getPtrType());
+    }
+    llvm::BasicBlock& entry = fn->getEntryBlock();
+    llvm::IRBuilder<> entryBuilder(&entry, entry.begin());
+    if (debugInfoEnabled && builder->getCurrentDebugLocation()) {
+        entryBuilder.SetCurrentDebugLocation(builder->getCurrentDebugLocation());
+    }
+    llvm::AllocaInst* allocaInst = entryBuilder.CreateAlloca(ty, nullptr, name);
+    invalidateDecayedArrayEntry(allocaInst);
+    localStackAllocas.insert(allocaInst);
+    return allocaInst;
+}
+
+void CodeGen::emitZeroArray(llvm::Value* arrayPtr, const TypeInfo& arrTy, const Span& span) {
+    if (!arrayPtr || !requireInsertBlock(span, "emitZeroArray")) return;
+    if (!validateArrayAllocationSize(arrTy, isStackLocalAddress(arrayPtr), span)) return;
+    llvm::Type* llvmArrTy = resolveLLVMType(arrTy);
+    if (!llvmArrTy) return;
+    emitAggregateZero(arrayPtr, llvmArrTy, span);
+}
+
+void CodeGen::emitArrayCopy(
+    llvm::Value* dstArrayPtr,
+    llvm::Value* srcArrayPtr,
+    const TypeInfo& dstArrTy,
+    const TypeInfo* srcArrTy,
+    const Span& span
+) {
+    if (!dstArrayPtr || !srcArrayPtr || !requireInsertBlock(span, "emitArrayCopy")) return;
+    const TypeInfo src = realArrayType(srcArrayPtr, srcArrTy ? *srcArrTy : TypeInfo{});
+    if (!areArrayTypesCompatible(dstArrTy, src, span)) {
+        return;
+    }
+
+    llvm::Type* llvmArrTy = resolveLLVMType(dstArrTy);
+    if (!llvmArrTy || !llvmArrTy->isArrayTy()) return;
+    emitAggregateCopy(dstArrayPtr, srcArrayPtr, llvmArrTy, span);
+}
+
+llvm::Value* CodeGen::ensureRValue(llvm::Value* val, TypeInfo& info, bool isLValue, const Span& span) {
+    if (!val) {
+        return getPoisonOrFallback(info);
+    }
+    if (!isLValue) {
+        return val;
+    }
+    if (!requireInsertBlock(span, "ensureRValue")) {
+        return getPoisonOrFallback(info);
+    }
+    if (info.isArray && info.pointerDepth == 0) {
+        llvm::Type* elemTy = info.elementType ? resolveLLVMType(*info.elementType) : getInt8Type();
+        if (!elemTy || elemTy->isVoidTy()) {
+            elemTy = getInt8Type();
+        }
+        llvm::Value* decayed = builder->CreateConstGEP2_64(resolveLLVMType(info), val, 0, 0, "arr.decay");
+        TypeInfo ptrInfo = info.elementType
+            ? info.elementType->pointerTo(info.isMutable)
+            : makeBuiltinTypeInfo("u8").pointerTo(info.isMutable);
+        ptrInfo.id = assignTypeId(ptrInfo);
+        lastValueIsDecayedArray = true;
+        lastDecayType = cloneNestedArrayType(info);
+        registerDecayedArrayEntry(decayed, info);
+        info = ptrInfo;
+        return decayed;
+    }
+    llvm::Type* ty = resolveLLVMType(info);
+    if (!ty || ty->isVoidTy()) {
+        return val;
+    }
+    return builder->CreateLoad(ty, val, "loadtmp");
+}
+
+bool CodeGen::areFunctionSignaturesCompatible(const TypeInfo& fromFn, const TypeInfo& toFn, const Span& span) {
+    if (!fromFn.hasFnSignature || !toFn.hasFnSignature) {
+        return true;
+    }
+    if (fromFn.fnIsVariadic != toFn.fnIsVariadic) {
+        reportErrorAt("C012", "Incompatible function pointer variadic signature", span);
+        return false;
+    }
+    if (fromFn.fnParamTypes.size() != toFn.fnParamTypes.size()) {
+        reportErrorAt("C012", "Function pointer parameter count mismatch: expected " +
+                      std::to_string(toFn.fnParamTypes.size()) + ", got " +
+                      std::to_string(fromFn.fnParamTypes.size()), span);
+        return false;
+    }
+    if (fromFn.fnReturnType && toFn.fnReturnType && !sameTypeStructure(*fromFn.fnReturnType, *toFn.fnReturnType)) {
+        reportErrorAt("C012", "Function pointer return type mismatch: expected '" +
+                      toFn.fnReturnType->toString() + "', got '" +
+                      fromFn.fnReturnType->toString() + "'", span);
+        return false;
+    }
+    for (std::size_t i = 0; i < fromFn.fnParamTypes.size(); ++i) {
+        if (!sameTypeStructure(fromFn.fnParamTypes[i], toFn.fnParamTypes[i])) {
+            reportErrorAt("C012", "Function pointer parameter " + std::to_string(i + 1) +
+                          " type mismatch: expected '" + toFn.fnParamTypes[i].toString() +
+                          "', got '" + fromFn.fnParamTypes[i].toString() + "'", span);
+            return false;
+        }
+    }
+    return true;
+}
+
+llvm::Value* CodeGen::castValueToType(llvm::Value* val, const TypeInfo& fromInfo, const TypeInfo& toInfo, const Span& span, bool allowExplicitCast) {
+    if (!allowExplicitCast && fromInfo.isStringType()
+        && toInfo.isPointer() && toInfo.isMutable) {
+        reportErrorAt("C002", "Cannot convert string to *mut", span);
+    }
+    if (!allowExplicitCast &&
+        fromInfo.kind == TypeInfo::Kind::Function &&
+        toInfo.kind == TypeInfo::Kind::Function) {
+        if (!areFunctionSignaturesCompatible(fromInfo, toInfo, span)) {
+            return getDefaultZeroConstant(toInfo);
+        }
+    }
+    if (fromInfo.isPointer() && toInfo.isPointer()) {
+        if (!arePointerQualifiersCompatible(fromInfo, toInfo, span, allowExplicitCast) && !allowExplicitCast) {
+            return getDefaultZeroConstant(toInfo);
+        }
+    }
+    llvm::Type* dstTy = resolveLLVMType(toInfo);
+    if (!dstTy || dstTy->isVoidTy()) {
+        return val;
+    }
+    if (!val) {
+        return getPoisonOrFallback(toInfo);
+    }
+    llvm::Type* srcTy = val->getType();
+    if (!requireInsertBlock(span, "castValueToType")) {
+        return getPoisonOrFallback(toInfo);
+    }
+
+    if (!allowExplicitCast) {
+        if (srcTy->isIntegerTy() && dstTy->isIntegerTy() &&
+            srcTy->getIntegerBitWidth() > dstTy->getIntegerBitWidth() &&
+            dstTy->getIntegerBitWidth() > 1 && fromInfo.kind != TypeInfo::Kind::Bool) {
+            reportWarningAt("W004", "Implicit narrowing conversion from '" + fromInfo.toString() +
+                "' to '" + toInfo.toString() + "'; use 'as'", span);
+        }
+        if (srcTy->isFloatingPointTy() && dstTy->isIntegerTy() && dstTy->getIntegerBitWidth() > 1) {
+            reportWarningAt("W009", "Implicit float to integer conversion; use 'as'", span);
+        }
+        if (srcTy->isIntegerTy() && toInfo.kind == TypeInfo::Kind::Enum &&
+            fromInfo.kind != TypeInfo::Kind::Enum && !toInfo.isPointer()) {
+            reportWarningAt("W008", "Implicit integer to enum conversion; use 'as'", span);
+        }
+    }
+
+    if (srcTy == dstTy) {
+        return val;
+    }
+
+    if (dstTy->isIntegerTy(1)) {
+        if (srcTy->isIntegerTy(1)) return val;
+        if (srcTy->isPointerTy()) return builder->CreateIsNotNull(val, "ptr2bool");
+        if (srcTy->isIntegerTy()) return builder->CreateICmpNE(val, llvm::Constant::getNullValue(srcTy), "int2bool");
+        if (srcTy->isFloatingPointTy()) return builder->CreateFCmpONE(val, llvm::Constant::getNullValue(srcTy), "fp2bool");
+    }
+
+    if (srcTy->isPointerTy() && dstTy->isPointerTy()) {
+        return val;
+    }
+    if (srcTy->isPointerTy() && dstTy->isIntegerTy()) {
+        if (!allowExplicitCast) {
+            reportErrorAt("C005", "Cannot implicitly convert '" + fromInfo.toString() + "' to '" + toInfo.toString() + "'; use explicit 'as' cast", span);
+            return getDefaultZeroConstant(toInfo);
+        }
+        return builder->CreatePtrToInt(val, dstTy, "ptr2int");
+    }
+    if (srcTy->isIntegerTy() && dstTy->isPointerTy()) {
+        if (!allowExplicitCast) {
+            reportErrorAt("C005", "Cannot implicitly convert integer '" + fromInfo.toString() + "' to '" + toInfo.toString() + "'; use explicit 'as' cast", span);
+            return getDefaultZeroConstant(toInfo);
+        }
+        return builder->CreateIntToPtr(val, dstTy, "int2ptr");
+    }
+    if (srcTy->isIntegerTy() && dstTy->isIntegerTy()) {
+        const unsigned srcBits = srcTy->getIntegerBitWidth();
+        const unsigned dstBits = dstTy->getIntegerBitWidth();
+        if (srcBits == dstBits) return val;
+        if (srcBits < dstBits) {
+            return isSignedIntType(fromInfo)
+                ? builder->CreateSExt(val, dstTy, "sext")
+                : builder->CreateZExt(val, dstTy, "zext");
+        }
+        return builder->CreateTrunc(val, dstTy, "trunc");
+    }
+    if (srcTy->isFloatingPointTy() && dstTy->isFloatingPointTy()) {
+        if (srcTy->getPrimitiveSizeInBits() < dstTy->getPrimitiveSizeInBits()) {
+            return builder->CreateFPExt(val, dstTy, "fpext");
+        }
+        return builder->CreateFPTrunc(val, dstTy, "fptrunc");
+    }
+    const bool canIntToFloat = isNumericType(fromInfo) ||
+                             fromInfo.kind == TypeInfo::Kind::Bool ||
+                             fromInfo.kind == TypeInfo::Kind::Enum;
+    if (canIntToFloat && dstTy->isFloatingPointTy() && srcTy->isIntegerTy()) {
+        return (isSignedIntType(fromInfo) || fromInfo.kind == TypeInfo::Kind::Enum)
+            ? builder->CreateSIToFP(val, dstTy, "sitofp")
+            : builder->CreateUIToFP(val, dstTy, "uitofp");
+    }
+    if (srcTy->isFloatingPointTy() && dstTy->isIntegerTy()) {
+        llvm::Function* satFn = nullptr;
+        const llvm::Intrinsic::ID intrId = isSignedIntType(toInfo)
+            ? llvm::Intrinsic::fptosi_sat
+            : llvm::Intrinsic::fptoui_sat;
+#if defined(LLVM_VERSION_MAJOR) && LLVM_VERSION_MAJOR >= 20
+        satFn = llvm::Intrinsic::getOrInsertDeclaration(module.get(), intrId, {dstTy, srcTy});
+#else
+        satFn = llvm::Intrinsic::getDeclaration(module.get(), intrId, {dstTy, srcTy});
+#endif
+        if (satFn) {
+            return builder->CreateCall(satFn, {val}, "fpsat");
+        }
+        return isSignedIntType(toInfo)
+            ? builder->CreateFPToSI(val, dstTy, "fptosi")
+            : builder->CreateFPToUI(val, dstTy, "fptoui");
+    }
+
+    reportErrorAt("C005", "Unsupported value conversion from '" + fromInfo.toString() + "' to '" + toInfo.toString() + "'", span);
+    return getDefaultZeroConstant(toInfo);
+}
+
+llvm::Value* CodeGen::promoteVariadicArg(llvm::Value* val, const TypeInfo& argTy, const Span& span) {
+    if (!val || !requireInsertBlock(span, "promoteVariadicArg")) return val;
+    llvm::Type* ty = val->getType();
     if (ty->isFloatTy()) {
-        return "f32";
+        return builder->CreateFPExt(val, getDoubleType(), "va.fpext");
     }
-    if (ty->isDoubleTy()) {
-        return "f64";
+    if (ty->isIntegerTy() && ty->getIntegerBitWidth() < 32) {
+        return isSignedIntType(argTy)
+            ? builder->CreateSExt(val, getInt32Type(), "va.sext")
+            : builder->CreateZExt(val, getInt32Type(), "va.zext");
+    }
+    return val;
+}
+
+llvm::Constant* CodeGen::getNullConstantForType(const TypeInfo& info) {
+    llvm::Type* ty = resolveLLVMType(info);
+    if (!ty || ty->isVoidTy()) {
+        return llvm::ConstantPointerNull::get(getPtrType());
+    }
+    return llvm::Constant::getNullValue(ty);
+}
+
+llvm::Constant* CodeGen::getDefaultZeroConstant(const TypeInfo& info) {
+    if (info.isStringType()) {
+        llvm::GlobalVariable* emptyGV = getOrCreateStringLiteral("");
+        llvm::Constant* zero = llvm::ConstantInt::get(getIntPtrType(), 0);
+        return llvm::ConstantExpr::getInBoundsGetElementPtr(
+            emptyGV->getValueType(),
+            emptyGV,
+            llvm::ArrayRef<llvm::Constant*>{zero, zero}
+        );
+    }
+    llvm::Type* ty = resolveLLVMType(info);
+    if (!ty || ty->isVoidTy()) {
+        return llvm::ConstantInt::get(getIntPtrType(), 0);
+    }
+    return llvm::Constant::getNullValue(ty);
+}
+
+llvm::Value* CodeGen::getPoisonOrFallback(const TypeInfo& info) {
+    llvm::Type* ty = resolveLLVMType(info);
+    if (!ty || ty->isVoidTy()) {
+        ty = getIntPtrType();
+    }
+    return llvm::PoisonValue::get(ty);
+}
+
+llvm::FunctionCallee CodeGen::getPrintfCallee() {
+    llvm::FunctionType* ft = llvm::FunctionType::get(getInt32Type(), {getPtrType()}, true);
+    return module->getOrInsertFunction("printf", ft);
+}
+
+llvm::GlobalVariable* CodeGen::getOrCreateFormatString(const std::string& key, const std::string& fmt) {
+    auto it = formatStrings.find(key);
+    if (it != formatStrings.end() && it->second) {
+        return it->second;
+    }
+    llvm::Constant* strConst = llvm::ConstantDataArray::getString(context, fmt, true);
+    auto* gv = new llvm::GlobalVariable(
+        *module,
+        strConst->getType(),
+        true,
+        llvm::GlobalValue::PrivateLinkage,
+        strConst,
+        key
+    );
+    formatStrings[key] = gv;
+    return gv;
+}
+
+llvm::GlobalVariable* CodeGen::getOrCreateStringLiteral(const std::string& text) {
+    auto it = stringLiteralCache.find(text);
+    if (it != stringLiteralCache.end() && it->second) {
+        return it->second;
+    }
+    llvm::Constant* strConst = llvm::ConstantDataArray::getString(context, text, true);
+    auto* gv = new llvm::GlobalVariable(
+        *module,
+        strConst->getType(),
+        true,
+        llvm::GlobalValue::PrivateLinkage,
+        strConst,
+        "gstr"
+    );
+    gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+    stringLiteralCache[text] = gv;
+    return gv;
+}
+
+void CodeGen::ensureStringHelpersDeclared() {
+    llvm::Type* sizeTy = getIntPtrType();
+    auto ensureHelper = [&](const std::string& name, llvm::FunctionType* expectedTy) {
+        llvm::GlobalValue* existingGV = module->getNamedValue(name);
+        if (existingGV) {
+            auto* existingFn = llvm::dyn_cast<llvm::Function>(existingGV);
+            if (!existingFn) {
+                reportErrorAt(
+                    "C013",
+                    "Global symbol '" + name + "' conflicts with runtime helper function",
+                    currentSpan
+                );
+                return;
+            }
+            if (existingFn->getFunctionType() != expectedTy) {
+                reportErrorAt(
+                    "C013",
+                    "Incompatible declaration for runtime helper '" + name + "'",
+                    currentSpan
+                );
+            }
+            return;
+        }
+        module->getOrInsertFunction(name, expectedTy);
+    };
+
+    ensureHelper("strlen", llvm::FunctionType::get(sizeTy, {getPtrType()}, false));
+    ensureHelper("strcmp", llvm::FunctionType::get(getInt32Type(), {getPtrType(), getPtrType()}, false));
+    ensureHelper("malloc", llvm::FunctionType::get(getPtrType(), {sizeTy}, false));
+    ensureHelper("free", llvm::FunctionType::get(getVoidType(), {getPtrType()}, false));
+    ensureHelper("memcpy", llvm::FunctionType::get(getPtrType(), {getPtrType(), getPtrType(), sizeTy}, false));
+}
+
+llvm::Value* CodeGen::emitSafeStrLen(llvm::Value* strPtr) {
+    ensureStringHelpersDeclared();
+    llvm::Type* sizeTy = getIntPtrType();
+    llvm::Function* strlenFn = llvm::dyn_cast_or_null<llvm::Function>(module->getNamedValue("strlen"));
+    llvm::FunctionType* expectedTy = llvm::FunctionType::get(sizeTy, {getPtrType()}, false);
+    if (!strlenFn || strlenFn->getFunctionType() != expectedTy) {
+        return llvm::ConstantInt::get(sizeTy, 0, false);
+    }
+
+    llvm::Value* p = strPtr ? strPtr : llvm::ConstantPointerNull::get(getPtrType());
+    llvm::Value* isNull = builder->CreateIsNull(p, "str.isnull");
+
+    llvm::BasicBlock* nullBB = llvm::BasicBlock::Create(context, "str.len.null", currentFunction);
+    llvm::BasicBlock* nonNullBB = llvm::BasicBlock::Create(context, "str.len.nonnull", currentFunction);
+    llvm::BasicBlock* mergeBB = llvm::BasicBlock::Create(context, "str.len.merge", currentFunction);
+
+    builder->CreateCondBr(isNull, nullBB, nonNullBB);
+
+    builder->SetInsertPoint(nullBB);
+    llvm::Value* zeroLen = llvm::ConstantInt::get(sizeTy, 0, false);
+    builder->CreateBr(mergeBB);
+
+    builder->SetInsertPoint(nonNullBB);
+    llvm::Value* realLen = builder->CreateCall(expectedTy, strlenFn, {p}, "str.len.call");
+    builder->CreateBr(mergeBB);
+
+    builder->SetInsertPoint(mergeBB);
+    llvm::PHINode* phi = builder->CreatePHI(sizeTy, 2, "str.safelen");
+    phi->addIncoming(zeroLen, nullBB);
+    phi->addIncoming(realLen, nonNullBB);
+    return phi;
+}
+
+void CodeGen::emitStringIndexBoundsCheck(llvm::Value* strPtr, llvm::Value* idxVal, const Span& span) {
+    if (!currentFunction || !builder->GetInsertBlock()) return;
+    llvm::Type* sizeTy = getIntPtrType();
+    llvm::Value* p = strPtr ? strPtr : llvm::ConstantPointerNull::get(getPtrType());
+    llvm::Value* isNull = builder->CreateIsNull(p, "str.idx.isnull");
+
+    llvm::BasicBlock* nullFailBB = llvm::BasicBlock::Create(context, "str.idx.nullfail", currentFunction);
+    llvm::BasicBlock* checkLenBB = llvm::BasicBlock::Create(context, "str.idx.checklen", currentFunction);
+    builder->CreateCondBr(isNull, nullFailBB, checkLenBB);
+
+    builder->SetInsertPoint(nullFailBB);
+    emitRuntimePanicTrap("string index out of bounds (null string)", "str.idx.null");
+
+    builder->SetInsertPoint(checkLenBB);
+    if (idxVal->getType() != sizeTy) {
+        idxVal = builder->CreateIntCast(idxVal, sizeTy, true, "str.idx.cast");
+    }
+    llvm::Value* strLen = emitSafeStrLen(p);
+    llvm::Value* zero = llvm::ConstantInt::get(sizeTy, 0, true);
+    llvm::Value* geZero = builder->CreateICmpSGE(idxVal, zero, "str.idx.ge0");
+    llvm::Value* ltLen = builder->CreateICmpULT(idxVal, strLen, "str.idx.ltlen");
+    llvm::Value* inBounds = builder->CreateAnd(geZero, ltLen, "str.idx.inbounds");
+
+    llvm::BasicBlock* failBB = llvm::BasicBlock::Create(context, "str.idx.fail", currentFunction);
+    llvm::BasicBlock* okBB = llvm::BasicBlock::Create(context, "str.idx.ok", currentFunction);
+    builder->CreateCondBr(inBounds, okBB, failBB);
+
+    builder->SetInsertPoint(failBB);
+    emitRuntimePanicTrap("string index out of bounds", "str.idx");
+
+    builder->SetInsertPoint(okBB);
+    (void)span;
+}
+
+void CodeGen::emitFreeIfTempString(llvm::Value* val) {
+    if (!val) return;
+    auto it = tempAllocatedStrings.find(val);
+    if (it == tempAllocatedStrings.end()) return;
+    tempAllocatedStrings.erase(it);
+    ensureStringHelpersDeclared();
+    llvm::Function* freeFn = llvm::dyn_cast_or_null<llvm::Function>(module->getNamedValue("free"));
+    llvm::FunctionType* freeTy = llvm::FunctionType::get(getVoidType(), {getPtrType()}, false);
+    if (freeFn && freeFn->getFunctionType() == freeTy && builder && builder->GetInsertBlock()) {
+        builder->CreateCall(freeTy, freeFn, {val});
+    }
+}
+
+void CodeGen::consumeTempString(llvm::Value* val) {
+    if (val) {
+        tempAllocatedStrings.erase(val);
+    }
+}
+
+// Ownership rule: emitStringConcat allocates a fresh heap buffer via malloc and registers it in
+// tempAllocatedStrings. Intermediate concat operands are freed immediately after copying, and
+// consumers either free temporary results (PrintASTNode, string comparisons) or take ownership
+// via consumeTempString (variable store, assignment, return, function call arguments).
+llvm::Value* CodeGen::emitStringConcat(llvm::Value* lhs, llvm::Value* rhs) {
+    ensureStringHelpersDeclared();
+    llvm::Type* sizeTy = getIntPtrType();
+    llvm::Function* mallocFn = llvm::dyn_cast_or_null<llvm::Function>(module->getNamedValue("malloc"));
+    llvm::Function* memcpyFn = llvm::dyn_cast_or_null<llvm::Function>(module->getNamedValue("memcpy"));
+    llvm::FunctionType* mallocTy = llvm::FunctionType::get(getPtrType(), {sizeTy}, false);
+    llvm::FunctionType* memcpyTy = llvm::FunctionType::get(getPtrType(), {getPtrType(), getPtrType(), sizeTy}, false);
+    if (!mallocFn || mallocFn->getFunctionType() != mallocTy || !memcpyFn || memcpyFn->getFunctionType() != memcpyTy) {
+        reportErrorAt("C013", "Runtime helpers 'malloc'/'memcpy' are unavailable or have incompatible signatures", currentSpan);
+        return llvm::ConstantPointerNull::get(getPtrType());
+    }
+
+    llvm::GlobalVariable* emptyGV = getOrCreateStringLiteral("");
+    llvm::Value* emptyPtr = builder->CreateConstGEP2_64(emptyGV->getValueType(), emptyGV, 0, 0, "str.empty");
+
+    llvm::Value* lRaw = lhs ? lhs : llvm::ConstantPointerNull::get(getPtrType());
+    llvm::Value* rRaw = rhs ? rhs : llvm::ConstantPointerNull::get(getPtrType());
+    llvm::Value* lPtr = builder->CreateSelect(builder->CreateIsNull(lRaw), emptyPtr, lRaw, "str.l.safe");
+    llvm::Value* rPtr = builder->CreateSelect(builder->CreateIsNull(rRaw), emptyPtr, rRaw, "str.r.safe");
+
+    llvm::Value* lLen = emitSafeStrLen(lPtr);
+    llvm::Value* rLen = emitSafeStrLen(rPtr);
+    llvm::Value* sumLen = builder->CreateAdd(lLen, rLen, "str.sumlen");
+
+    llvm::Value* ovf = builder->CreateICmpULT(sumLen, lLen, "str.len.ovf");
+    llvm::BasicBlock* ovfBB = llvm::BasicBlock::Create(context, "str.len.ovf.fail", currentFunction);
+    llvm::BasicBlock* lenOkBB = llvm::BasicBlock::Create(context, "str.len.ok", currentFunction);
+    builder->CreateCondBr(ovf, ovfBB, lenOkBB);
+    builder->SetInsertPoint(ovfBB);
+    emitRuntimePanicTrap("string length overflow", "str.ovf");
+    builder->SetInsertPoint(lenOkBB);
+
+    llvm::Value* totalAlloc = builder->CreateAdd(sumLen, llvm::ConstantInt::get(sizeTy, 1), "str.alloc");
+
+    llvm::Value* buf = builder->CreateCall(mallocTy, mallocFn, {totalAlloc}, "str.buf");
+    llvm::Value* allocNull = builder->CreateIsNull(buf, "str.alloc.isnull");
+    llvm::BasicBlock* failBB = llvm::BasicBlock::Create(context, "str.alloc.fail", currentFunction);
+    llvm::BasicBlock* okBB = llvm::BasicBlock::Create(context, "str.alloc.ok", currentFunction);
+    builder->CreateCondBr(allocNull, failBB, okBB);
+
+    builder->SetInsertPoint(failBB);
+    emitRuntimePanicTrap("out of memory in string concatenation", "str.alloc");
+
+    builder->SetInsertPoint(okBB);
+    builder->CreateCall(memcpyTy, memcpyFn, {buf, lPtr, lLen});
+
+    llvm::Value* dstR = builder->CreateGEP(getInt8Type(), buf, {lLen}, "str.dst.r");
+    llvm::Value* rWithNull = builder->CreateAdd(rLen, llvm::ConstantInt::get(sizeTy, 1), "r.with.null");
+    builder->CreateCall(memcpyTy, memcpyFn, {dstR, rPtr, rWithNull});
+
+    emitFreeIfTempString(lhs);
+    emitFreeIfTempString(rhs);
+    tempAllocatedStrings.insert(buf);
+    return buf;
+}
+
+llvm::Value* CodeGen::emitStringEquals(llvm::Value* lhs, llvm::Value* rhs, bool negate) {
+    ensureStringHelpersDeclared();
+    llvm::Function* strcmpFn = llvm::dyn_cast_or_null<llvm::Function>(module->getNamedValue("strcmp"));
+    llvm::FunctionType* strcmpTy = llvm::FunctionType::get(getInt32Type(), {getPtrType(), getPtrType()}, false);
+    if (!strcmpFn || strcmpFn->getFunctionType() != strcmpTy) {
+        return llvm::ConstantInt::get(getBoolType(), negate ? 1 : 0, false);
+    }
+
+    llvm::GlobalVariable* emptyGV = getOrCreateStringLiteral("");
+    llvm::Value* emptyPtr = builder->CreateConstGEP2_64(emptyGV->getValueType(), emptyGV, 0, 0, "str.eq.empty");
+
+    llvm::Value* lRaw = lhs ? lhs : llvm::ConstantPointerNull::get(getPtrType());
+    llvm::Value* rRaw = rhs ? rhs : llvm::ConstantPointerNull::get(getPtrType());
+    llvm::Value* lPtr = builder->CreateSelect(builder->CreateIsNull(lRaw), emptyPtr, lRaw, "str.eq.l");
+    llvm::Value* rPtr = builder->CreateSelect(builder->CreateIsNull(rRaw), emptyPtr, rRaw, "str.eq.r");
+
+    llvm::Value* cmp = builder->CreateCall(strcmpTy, strcmpFn, {lPtr, rPtr}, "strcmp.res");
+    llvm::Value* zero = llvm::ConstantInt::get(getInt32Type(), 0);
+    return negate ? builder->CreateICmpNE(cmp, zero, "str.ne") : builder->CreateICmpEQ(cmp, zero, "str.eq");
+}
+
+llvm::Value* CodeGen::emitStringCompare(llvm::Value* lhs, llvm::Value* rhs, const std::string& op) {
+    ensureStringHelpersDeclared();
+    llvm::Function* strcmpFn = llvm::dyn_cast_or_null<llvm::Function>(module->getNamedValue("strcmp"));
+    llvm::FunctionType* strcmpTy = llvm::FunctionType::get(getInt32Type(), {getPtrType(), getPtrType()}, false);
+    if (!strcmpFn || strcmpFn->getFunctionType() != strcmpTy) {
+        return llvm::ConstantInt::get(getBoolType(), 0, false);
+    }
+
+    llvm::GlobalVariable* emptyGV = getOrCreateStringLiteral("");
+    llvm::Value* emptyPtr = builder->CreateConstGEP2_64(emptyGV->getValueType(), emptyGV, 0, 0, "str.cmp.empty");
+
+    llvm::Value* lRaw = lhs ? lhs : llvm::ConstantPointerNull::get(getPtrType());
+    llvm::Value* rRaw = rhs ? rhs : llvm::ConstantPointerNull::get(getPtrType());
+    llvm::Value* lPtr = builder->CreateSelect(builder->CreateIsNull(lRaw), emptyPtr, lRaw, "str.cmp.l");
+    llvm::Value* rPtr = builder->CreateSelect(builder->CreateIsNull(rRaw), emptyPtr, rRaw, "str.cmp.r");
+
+    llvm::Value* cmp = builder->CreateCall(strcmpTy, strcmpFn, {lPtr, rPtr}, "strcmp.rel");
+    llvm::Value* zero = llvm::ConstantInt::get(getInt32Type(), 0);
+    if (op == "<") return builder->CreateICmpSLT(cmp, zero, "str.lt");
+    if (op == "<=") return builder->CreateICmpSLE(cmp, zero, "str.le");
+    if (op == ">") return builder->CreateICmpSGT(cmp, zero, "str.gt");
+    if (op == ">=") return builder->CreateICmpSGE(cmp, zero, "str.ge");
+    if (op == "!=") return builder->CreateICmpNE(cmp, zero, "str.ne");
+    return builder->CreateICmpEQ(cmp, zero, "str.eq");
+}
+
+void CodeGen::emitPrintValue(llvm::Value* val, const TypeInfo& info) {
+    if (!val) {
+        reportErrorAt("C005", "Cannot print null/missing value", currentSpan);
+        return;
+    }
+    if (!currentFunction) return;
+    llvm::FunctionCallee printfFn = getPrintfCallee();
+    llvm::Type* ty = val->getType();
+
+    if (info.isStringType()) {
+        llvm::GlobalVariable* emptyGV = getOrCreateStringLiteral("");
+        llvm::Value* emptyPtr = builder->CreateConstGEP2_64(emptyGV->getValueType(), emptyGV, 0, 0);
+        llvm::Value* safeStr = ty->isPointerTy()
+            ? builder->CreateSelect(builder->CreateIsNull(val), emptyPtr, val, "print.str.safe")
+            : emptyPtr;
+        llvm::GlobalVariable* fmtGV = getOrCreateFormatString("fmt.str", "%s\n");
+        llvm::Value* fmtPtr = builder->CreateConstGEP2_64(fmtGV->getValueType(), fmtGV, 0, 0);
+        builder->CreateCall(printfFn, {fmtPtr, safeStr});
+        return;
+    }
+    const bool plainValue = !info.isPointer() && !info.isArray;
+    if ((plainValue && info.kind == TypeInfo::Kind::Bool) || ty->isIntegerTy(1)) {
+        llvm::Value* b1 = ty->isIntegerTy(1) ? val : castValueToType(val, info, makeBuiltinTypeInfo("bool"), currentSpan);
+        llvm::GlobalVariable* tGV = getOrCreateStringLiteral("true");
+        llvm::GlobalVariable* fGV = getOrCreateStringLiteral("false");
+        llvm::Value* tPtr = builder->CreateConstGEP2_64(tGV->getValueType(), tGV, 0, 0);
+        llvm::Value* fPtr = builder->CreateConstGEP2_64(fGV->getValueType(), fGV, 0, 0);
+        llvm::Value* chosen = builder->CreateSelect(b1, tPtr, fPtr, "bool.str");
+        llvm::GlobalVariable* fmtGV = getOrCreateFormatString("fmt.bool", "%s\n");
+        llvm::Value* fmtPtr = builder->CreateConstGEP2_64(fmtGV->getValueType(), fmtGV, 0, 0);
+        builder->CreateCall(printfFn, {fmtPtr, chosen});
+        return;
+    }
+    if (plainValue && info.kind == TypeInfo::Kind::Char) {
+        llvm::Value* c32 = builder->CreateZExt(val, getInt32Type(), "char.zext");
+        llvm::GlobalVariable* fmtGV = getOrCreateFormatString("fmt.char", "%c\n");
+        llvm::Value* fmtPtr = builder->CreateConstGEP2_64(fmtGV->getValueType(), fmtGV, 0, 0);
+        builder->CreateCall(printfFn, {fmtPtr, c32});
+        return;
+    }
+    if (ty->isFloatingPointTy()) {
+        llvm::Value* dVal = ty->isDoubleTy() ? val : builder->CreateFPExt(val, getDoubleType(), "fp.ext");
+        llvm::GlobalVariable* fmtGV = getOrCreateFormatString("fmt.float", "%g\n");
+        llvm::Value* fmtPtr = builder->CreateConstGEP2_64(fmtGV->getValueType(), fmtGV, 0, 0);
+        builder->CreateCall(printfFn, {fmtPtr, dVal});
+        return;
     }
     if (ty->isPointerTy()) {
-        return isString ? "string" : "*i64";
+        llvm::GlobalVariable* fmtGV = getOrCreateFormatString("fmt.ptr", "%p\n");
+        llvm::Value* fmtPtr = builder->CreateConstGEP2_64(fmtGV->getValueType(), fmtGV, 0, 0);
+        builder->CreateCall(printfFn, {fmtPtr, val});
+        return;
     }
     if (ty->isIntegerTy()) {
-        const unsigned bits = ty->getIntegerBitWidth();
-        if (bits == 1 && !preferUnsigned) {
-            return "bool";
-        }
-        const char prefix = preferUnsigned ? 'u' : 'i';
-        return std::string(1, prefix) + std::to_string(bits);
-    }
-    if (auto* stTy = llvm::dyn_cast<llvm::StructType>(ty)) {
-        if (!stTy->getName().empty()) {
-            return stTy->getName().str();
-        }
-    }
-    return "i64";
-}
-
-llvm::Type* CodeGen::getTypeFromName(const std::string& typeName, const ASTNode* origin) {
-    if (isPointerTypeName(typeName)) {
-        return builder->getPtrTy();
-    }
-    if (!typeName.empty() && typeName.front() == '[' && typeName.back() == ']') {
-        return builder->getPtrTy();
-    }
-    if (typeName == "void") {
-        return builder->getVoidTy();
-    }
-    if (typeName == "u1" || typeName == "i1" || typeName == "bool") {
-        return builder->getInt1Ty();
-    }
-    if (typeName == "u8" || typeName == "i8" || typeName == "char") {
-        return builder->getInt8Ty();
-    }
-    if (typeName == "u16" || typeName == "i16") {
-        return builder->getInt16Ty();
-    }
-    if (typeName == "u32" || typeName == "i32") {
-        return builder->getInt32Ty();
-    }
-    if (typeName == "u64" || typeName == "i64") {
-        return builder->getInt64Ty();
-    }
-    if (typeName == "f32") {
-        return builder->getFloatTy();
-    }
-    if (typeName == "f64") {
-        return builder->getDoubleTy();
-    }
-    if (isStringTypeName(typeName)) {
-        return builder->getPtrTy();
-    }
-
-    const auto stIt = structTable.find(typeName);
-    if (stIt != structTable.end() && stIt->second.llvmType) {
-        return stIt->second.llvmType;
-    }
-
-    const std::string prefixedName = applyModulePrefix(typeName);
-    const auto prefIt = structTable.find(prefixedName);
-    if (prefIt != structTable.end() && prefIt->second.llvmType) {
-        return prefIt->second.llvmType;
-    }
-
-    if (auto* existingStruct = llvm::StructType::getTypeByName(*context, typeName)) {
-        return existingStruct;
-    }
-    if (auto* prefixedStruct = llvm::StructType::getTypeByName(*context, prefixedName)) {
-        return prefixedStruct;
-    }
-
-    if (enumTypes.find(typeName) != enumTypes.end() ||
-        enumTypes.find(prefixedName) != enumTypes.end()) {
-        return builder->getInt32Ty();
-    }
-
-    recordDiag(CodeGenDiag::makeUnknownType(
-        diagFilePath_,
-        typeName,
-        {},
-        nodeLine(origin),
-        nodeCol(origin),
-        diagSourceText_
-    ));
-    throw std::runtime_error("Unknown data type: " + typeName);
-}
-
-llvm::Type* CodeGen::getTypeFromSpec(
-    const TypeSpec& spec,
-    std::string_view fallback,
-    const ASTNode* origin
-) {
-    if (spec.isFunctionType) {
-        return builder->getPtrTy();
-    }
-    if (spec.pointerDepth > 0) {
-        return builder->getPtrTy();
-    }
-    if (spec.elementType) {
-        llvm::Type* elemTy = getTypeFromSpec(*spec.elementType, {}, origin);
-        if (spec.hasArraySize) {
-            return llvm::ArrayType::get(elemTy, spec.arraySize);
-        }
-        return builder->getPtrTy();
-    }
-    const std::string base = !spec.name.empty()
-        ? spec.name
-        : (!fallback.empty() ? std::string(fallback) : std::string("i64"));
-    return getTypeFromName(base, origin);
-}
-
-llvm::Function* CodeGen::getPrintfFunction() {
-    llvm::Function* fn = module->getFunction("printf");
-    if (!fn) {
-        llvm::FunctionType* printfType = llvm::FunctionType::get(
-            builder->getInt32Ty(),
-            builder->getPtrTy(),
-            true
-        );
-        fn = llvm::Function::Create(
-            printfType,
-            llvm::Function::ExternalLinkage,
-            "printf",
-            module.get()
-        );
-    }
-    return fn;
-}
-
-llvm::Value* CodeGen::castValueToType(
-    llvm::Value* value,
-    const std::string& targetTypeName,
-    llvm::Type* targetType,
-    const ASTNode* origin,
-    std::string_view exprText
-) {
-    if (!value || !targetType) {
-        throw std::runtime_error("Invalid value or target type for cast");
-    }
-
-    llvm::Type* srcType = value->getType();
-    if (srcType == targetType) {
-        return value;
-    }
-
-    if (srcType->isPointerTy() && targetType->isPointerTy()) {
-        return value;
-    }
-
-    if (srcType->isPointerTy() && targetType->isIntegerTy()) {
-        return builder->CreatePtrToInt(value, targetType, "ptrtointtmp");
-    }
-
-    if (srcType->isIntegerTy() && targetType->isPointerTy()) {
-        return builder->CreateIntToPtr(value, targetType, "inttoptrtmp");
-    }
-
-    if (srcType->isIntegerTy() && targetType->isIntegerTy()) {
-        const bool isSigned = isSignedIntTypeName(targetTypeName);
-        return builder->CreateIntCast(value, targetType, isSigned, "casttmp");
-    }
-
-    if (srcType->isFloatingPointTy() && targetType->isFloatingPointTy()) {
-        if (srcType->getPrimitiveSizeInBits() < targetType->getPrimitiveSizeInBits()) {
-            return builder->CreateFPExt(value, targetType, "fpexttmp");
-        }
-        return builder->CreateFPTrunc(value, targetType, "fptrunctmp");
-    }
-
-    if (srcType->isIntegerTy() && targetType->isFloatingPointTy()) {
-        if (isUnsignedIntTypeName(targetTypeName)) {
-            return builder->CreateUIToFP(value, targetType, "uitofptmp");
-        }
-        return builder->CreateSIToFP(value, targetType, "sitofptmp");
-    }
-
-    if (srcType->isFloatingPointTy() && targetType->isIntegerTy()) {
-        if (isUnsignedIntTypeName(targetTypeName)) {
-            return builder->CreateFPToUI(value, targetType, "fptouitmp");
-        }
-        return builder->CreateFPToSI(value, targetType, "fptositmp");
-    }
-
-    const std::string fromName = inferTypeNameFromLLVMType(srcType);
-    recordDiag(CodeGenDiag::makeIncompatibleCast(
-        diagFilePath_,
-        fromName,
-        targetTypeName,
-        exprText,
-        nodeLine(origin),
-        nodeCol(origin),
-        diagSourceText_
-    ));
-    throw std::runtime_error("Incompatible type conversion");
-}
-
-std::string CodeGen::inferExpressionTypeName(ASTNode* node, llvm::Value* val) {
-    if (!node) {
-        return inferTypeNameFromLLVMType(val ? val->getType() : nullptr);
-    }
-
-    if (auto* castExpr = dynamic_cast<CastASTNode*>(node)) {
-        return resolveTypeName(castExpr->targetType, "i64");
-    }
-
-    if (auto* varExpr = dynamic_cast<VariableASTNode*>(node)) {
-        const VariableInfo* info = findVariable(varExpr->name);
-        if (info && !info->typeName.empty()) {
-            return info->typeName;
-        }
-        return inferTypeNameFromLLVMType(
-            val ? val->getType() : nullptr,
-            false,
-            info ? info->isString : false
-        );
-    }
-
-    if (auto* callExpr = dynamic_cast<FunctionCallASTNode*>(node)) {
-        const std::string resolvedCallName = resolveImportedOrPrefixedName(callExpr->name);
-        auto it = functionTable.find(resolvedCallName);
-        if (it == functionTable.end()) {
-            it = functionTable.find(callExpr->name);
-        }
-        if (it != functionTable.end() && !it->second.returnTypeName.empty()) {
-            return it->second.returnTypeName;
-        }
-        return inferTypeNameFromLLVMType(val ? val->getType() : nullptr);
-    }
-
-    if (auto* numExpr = dynamic_cast<NumberASTNode*>(node)) {
-        if (numExpr->literalKind == TokenType::FLOAT_LITERAL ||
-            numExpr->value.find('.') != std::string::npos) {
-            return "f64";
-        }
-        return "i64";
-    }
-
-    if (dynamic_cast<StringASTNode*>(node)) {
-        return "string";
-    }
-
-    if (dynamic_cast<CharLiteralASTNode*>(node)) {
-        return "char";
-    }
-
-    if (dynamic_cast<BoolLiteralASTNode*>(node)) {
-        return "bool";
-    }
-
-    if (auto* unaryExpr = dynamic_cast<UnaryASTNode*>(node)) {
-        if (unaryExpr->op == "&") {
-            std::string innerType = inferExpressionTypeName(unaryExpr->operand.get(), nullptr);
-            return "*" + innerType;
-        }
-        if (unaryExpr->op == "*") {
-            std::string innerType = inferExpressionTypeName(unaryExpr->operand.get(), nullptr);
-            return inferPointeeTypeName(innerType);
-        }
-        if (unaryExpr->op == "not") {
-            return "bool";
-        }
-        return inferExpressionTypeName(unaryExpr->operand.get(), val);
-    }
-
-    if (auto* binaryExpr = dynamic_cast<BinaryASTNode*>(node)) {
-        const std::string& op = binaryExpr->op;
-        if (op == "and" || op == "or" ||
-            op == "==" || op == "!=" ||
-            op == "<" || op == "<=" ||
-            op == ">" || op == ">=") {
-            return "bool";
-        }
-        if (op == "<<" || op == ">>") {
-            return inferExpressionTypeName(binaryExpr->left.get(), val);
-        }
-        const std::string leftType = inferExpressionTypeName(binaryExpr->left.get(), nullptr);
-        const std::string rightType = inferExpressionTypeName(binaryExpr->right.get(), nullptr);
-        if (leftType == "f64" || rightType == "f64") {
-            return "f64";
-        }
-        if (leftType == "f32" || rightType == "f32") {
-            return "f32";
-        }
-        if (isUnsignedIntTypeName(leftType) || isUnsignedIntTypeName(rightType)) {
-            if (val && val->getType()->isIntegerTy()) {
-                return "u" + std::to_string(val->getType()->getIntegerBitWidth());
-            }
-            return isUnsignedIntTypeName(leftType) ? leftType : rightType;
-        }
-        return inferTypeNameFromLLVMType(val ? val->getType() : nullptr);
-    }
-
-    return inferTypeNameFromLLVMType(val ? val->getType() : nullptr);
-}
-
-llvm::Value* CodeGen::getAddressOfExpression(
-    ASTNode* node,
-    std::string* outTypeName,
-    std::string* outPointeeTypeName,
-    bool* outIsString
-) {
-    if (!node) {
-        throw std::runtime_error("Invalid target expression");
-    }
-
-    if (auto* varNode = dynamic_cast<VariableASTNode*>(node)) {
-        const VariableInfo* info = findVariable(varNode->name);
-        if (!info || !info->allocation) {
-            recordDiag(CodeGenDiag::makeUndefinedVariable(
-                diagFilePath_,
-                varNode->name,
-                collectVisibleVariableNames(),
-                nodeLine(varNode),
-                nodeCol(varNode),
-                diagSourceText_
-            ));
-            throw std::runtime_error("Unknown variable: " + varNode->name);
-        }
-        if (outTypeName) {
-            *outTypeName = info->typeName;
-        }
-        if (outPointeeTypeName) {
-            *outPointeeTypeName = !info->pointeeTypeName.empty()
-                ? info->pointeeTypeName
-                : inferPointeeTypeName(info->typeName);
-        }
-        if (outIsString) {
-            *outIsString = info->isString;
-        }
-        return info->allocation;
-    }
-
-    if (auto* fieldNode = dynamic_cast<FieldAccessASTNode*>(node)) {
-        if (!fieldNode->object) {
-            throw std::runtime_error("Invalid object in field access");
-        }
-
-        llvm::Value* basePtr = nullptr;
-        llvm::StructType* structTy = nullptr;
-        std::string structName;
-
-        if (auto* objVar = dynamic_cast<VariableASTNode*>(fieldNode->object.get())) {
-            const VariableInfo* info = findVariable(objVar->name);
-            if (!info || !info->allocation) {
-                recordDiag(CodeGenDiag::makeUndefinedVariable(
-                    diagFilePath_,
-                    objVar->name,
-                    collectVisibleVariableNames(),
-                    nodeLine(objVar),
-                    nodeCol(objVar),
-                    diagSourceText_
-                ));
-                throw std::runtime_error("Unknown struct variable: " + objVar->name);
-            }
-            llvm::Type* allocTy = info->allocation->getAllocatedType();
-            if (auto* directStruct = llvm::dyn_cast<llvm::StructType>(allocTy)) {
-                basePtr = info->allocation;
-                structName = !info->typeName.empty()
-                    ? stripPointerPrefix(info->typeName)
-                    : directStruct->getName().str();
-                structTy = directStruct;
-            } else if (allocTy->isPointerTy()) {
-                basePtr = builder->CreateLoad(allocTy, info->allocation, objVar->name + ".deref");
-                structName = !info->pointeeTypeName.empty()
-                    ? stripPointerPrefix(info->pointeeTypeName)
-                    : stripPointerPrefix(info->typeName);
-            }
-        } else if (auto* objUnary = dynamic_cast<UnaryASTNode*>(fieldNode->object.get());
-                   objUnary && objUnary->op == "*") {
-            std::string ptrTypeName;
-            bool ptrIsString = false;
-            llvm::Value* ptrVal = generateExpression(
-                objUnary->operand.get(),
-                &ptrTypeName,
-                &ptrIsString
-            );
-            if (!ptrVal || !ptrVal->getType()->isPointerTy()) {
-                throw std::runtime_error("Cannot dereference non-pointer expression in field access");
-            }
-            basePtr = ptrVal;
-            structName = stripPointerPrefix(
-                ptrIsString ? std::string("char") : inferPointeeTypeName(ptrTypeName)
-            );
+        if (isUnsignedIntType(info)) {
+            llvm::Value* u64 = (ty->getIntegerBitWidth() < 64)
+                ? builder->CreateZExt(val, getInt64Type(), "u.zext")
+                : (ty->getIntegerBitWidth() > 64 ? builder->CreateTrunc(val, getInt64Type(), "u.trunc") : val);
+            llvm::GlobalVariable* fmtGV = getOrCreateFormatString("fmt.u64", "%llu\n");
+            llvm::Value* fmtPtr = builder->CreateConstGEP2_64(fmtGV->getValueType(), fmtGV, 0, 0);
+            builder->CreateCall(printfFn, {fmtPtr, u64});
         } else {
-            std::string objTypeName;
-            llvm::Value* objVal = generateExpression(fieldNode->object.get(), &objTypeName);
-            if (objVal->getType()->isPointerTy()) {
-                basePtr = objVal;
-                structName = stripPointerPrefix(objTypeName);
-            } else {
-                llvm::AllocaInst* tmp = builder->CreateAlloca(objVal->getType(), nullptr, "fieldtmp");
-                builder->CreateStore(objVal, tmp);
-                basePtr = tmp;
-                structTy = llvm::dyn_cast<llvm::StructType>(objVal->getType());
-                structName = !objTypeName.empty()
-                    ? stripPointerPrefix(objTypeName)
-                    : (structTy ? structTy->getName().str() : std::string());
+            llvm::Value* i64 = (ty->getIntegerBitWidth() < 64)
+                ? builder->CreateSExt(val, getInt64Type(), "s.sext")
+                : (ty->getIntegerBitWidth() > 64 ? builder->CreateTrunc(val, getInt64Type(), "s.trunc") : val);
+            llvm::GlobalVariable* fmtGV = getOrCreateFormatString("fmt.i64", "%lld\n");
+            llvm::Value* fmtPtr = builder->CreateConstGEP2_64(fmtGV->getValueType(), fmtGV, 0, 0);
+            builder->CreateCall(printfFn, {fmtPtr, i64});
+        }
+        return;
+    }
+    if (plainValue && (info.kind == TypeInfo::Kind::Struct || info.kind == TypeInfo::Kind::Union)) {
+        llvm::GlobalVariable* fmtGV = getOrCreateFormatString("fmt.struct", "<%s>\n");
+        llvm::Value* fmtPtr = builder->CreateConstGEP2_64(fmtGV->getValueType(), fmtGV, 0, 0);
+        llvm::GlobalVariable* nameGV = getOrCreateStringLiteral(stripMangledPrefixForDisplay(info.name));
+        llvm::Value* namePtr = builder->CreateConstGEP2_64(nameGV->getValueType(), nameGV, 0, 0);
+        builder->CreateCall(printfFn, {fmtPtr, namePtr});
+    }
+}
+
+void CodeGen::emitRuntimePanicTrap(const std::string& msg, const char* blockPrefix) {
+    if (!currentFunction || !builder->GetInsertBlock()) return;
+
+    const std::string fullMsg = "stobx runtime panic: " + msg + "\n";
+    llvm::GlobalVariable* msgGV = getOrCreateStringLiteral(fullMsg);
+    llvm::Value* msgPtr = builder->CreateConstGEP2_64(msgGV->getValueType(), msgGV, 0, 0, std::string(blockPrefix) + ".panic.msg");
+    if (isTargetWindows()) {
+        auto writeFn = module->getOrInsertFunction("_write",
+            llvm::FunctionType::get(getInt32Type(), {getInt32Type(), getPtrType(), getInt32Type()}, false));
+        builder->CreateCall(writeFn, {llvm::ConstantInt::get(getInt32Type(), 2), msgPtr,
+                                      llvm::ConstantInt::get(getInt32Type(), static_cast<uint32_t>(fullMsg.size()))});
+    } else {
+        auto writeFn = module->getOrInsertFunction("write",
+            llvm::FunctionType::get(getInt64Type(), {getInt32Type(), getPtrType(), getInt64Type()}, false));
+        builder->CreateCall(writeFn, {llvm::ConstantInt::get(getInt32Type(), 2), msgPtr,
+                                      llvm::ConstantInt::get(getInt64Type(), fullMsg.size())});
+    }
+    auto abortFn = module->getOrInsertFunction("abort",
+        llvm::FunctionType::get(getVoidType(), {}, false));
+    llvm::CallInst* abortCall = builder->CreateCall(abortFn, {});
+    abortCall->setDoesNotReturn();
+    builder->CreateUnreachable();
+}
+
+void CodeGen::emitNullCheck(llvm::Value* ptrVal, const Span& span) {
+    (void)span;
+    if (!ptrVal || !ptrVal->getType()->isPointerTy() || !currentFunction || !builder->GetInsertBlock()) {
+        return;
+    }
+    llvm::Value* isNull = builder->CreateIsNull(ptrVal, "ptr.isnull");
+    llvm::BasicBlock* failBB = llvm::BasicBlock::Create(context, "ptr.null.fail", currentFunction);
+    llvm::BasicBlock* okBB = llvm::BasicBlock::Create(context, "ptr.null.ok", currentFunction);
+    builder->CreateCondBr(isNull, failBB, okBB);
+
+    builder->SetInsertPoint(failBB);
+    emitRuntimePanicTrap("null pointer dereference", "ptr.null");
+
+    builder->SetInsertPoint(okBB);
+}
+
+void CodeGen::emitBoundsCheck(llvm::Value* idxVal, uint64_t arraySize, const Span& span) {
+    if (!idxVal || !currentFunction || !builder->GetInsertBlock()) return;
+    llvm::Type* idxTy = getIntPtrType();
+    if (idxVal->getType() != idxTy) {
+        idxVal = builder->CreateIntCast(idxVal, idxTy, true, "idx.cast");
+    }
+    llvm::Value* zero = llvm::ConstantInt::get(idxTy, 0, true);
+    llvm::Value* sizeConst = llvm::ConstantInt::get(idxTy, arraySize, false);
+    llvm::Value* geZero = builder->CreateICmpSGE(idxVal, zero, "idx.ge0");
+    llvm::Value* ltSize = builder->CreateICmpULT(idxVal, sizeConst, "idx.lt.len");
+    llvm::Value* inBounds = builder->CreateAnd(geZero, ltSize, "idx.inbounds");
+
+    llvm::BasicBlock* failBB = llvm::BasicBlock::Create(context, "bounds.fail", currentFunction);
+    llvm::BasicBlock* okBB = llvm::BasicBlock::Create(context, "bounds.ok", currentFunction);
+    builder->CreateCondBr(inBounds, okBB, failBB);
+
+    builder->SetInsertPoint(failBB);
+    emitRuntimePanicTrap("array index out of bounds", "bounds");
+    builder->SetInsertPoint(okBB);
+    (void)span;
+}
+
+void CodeGen::emitDivRemSafetyChecks(const std::string& op, llvm::Value* lhs, llvm::Value* rhs, bool isSigned, const Span& span) {
+    if (!lhs || !rhs || !currentFunction || !builder->GetInsertBlock()) return;
+    llvm::Type* ty = rhs->getType();
+    if (!ty->isIntegerTy()) return;
+
+    llvm::Value* zero = llvm::Constant::getNullValue(ty);
+    llvm::Value* isZero = builder->CreateICmpEQ(rhs, zero, "div.iszero");
+
+    llvm::Value* badCond = isZero;
+    if (isSigned && (op == "/" || op == "%")) {
+        const unsigned bw = ty->getIntegerBitWidth();
+        llvm::Value* minVal = llvm::ConstantInt::get(ty->getContext(), llvm::APInt::getSignedMinValue(bw));
+        llvm::Value* negOne = llvm::Constant::getAllOnesValue(ty);
+        llvm::Value* isMin = builder->CreateICmpEQ(lhs, minVal, "div.ismin");
+        llvm::Value* isNegOne = builder->CreateICmpEQ(rhs, negOne, "div.isneg1");
+        llvm::Value* isOv = builder->CreateAnd(isMin, isNegOne, "div.ov");
+        badCond = builder->CreateOr(isZero, isOv, "div.bad");
+    }
+
+    llvm::BasicBlock* failBB = llvm::BasicBlock::Create(context, "div.fail", currentFunction);
+    llvm::BasicBlock* okBB = llvm::BasicBlock::Create(context, "div.ok", currentFunction);
+    builder->CreateCondBr(badCond, failBB, okBB);
+
+    builder->SetInsertPoint(failBB);
+    emitRuntimePanicTrap("division/remainder by zero or signed overflow", "div");
+    (void)span;
+
+    builder->SetInsertPoint(okBB);
+}
+
+llvm::Value* CodeGen::emitAddOverflowCheck(llvm::Value* lhs, llvm::Value* rhs, bool isSigned, const Span& span) {
+    if (!lhs || !rhs || !lhs->getType()->isIntegerTy() || !currentFunction || !builder->GetInsertBlock()) {
+        return nullptr;
+    }
+    llvm::Type* intTy = lhs->getType();
+    if (rhs->getType() != intTy) {
+        rhs = builder->CreateIntCast(rhs, intTy, isSigned, "add.ov.cast");
+    }
+    const llvm::Intrinsic::ID intrId = isSigned ? llvm::Intrinsic::sadd_with_overflow : llvm::Intrinsic::uadd_with_overflow;
+#if defined(LLVM_VERSION_MAJOR) && LLVM_VERSION_MAJOR >= 20
+    llvm::Function* ovFn = llvm::Intrinsic::getOrInsertDeclaration(module.get(), intrId, {intTy});
+#else
+    llvm::Function* ovFn = llvm::Intrinsic::getDeclaration(module.get(), intrId, {intTy});
+#endif
+    if (!ovFn) {
+        return builder->CreateAdd(lhs, rhs, "add");
+    }
+    llvm::Value* resPair = builder->CreateCall(ovFn, {lhs, rhs}, "add.ov.res");
+    llvm::Value* sum = builder->CreateExtractValue(resPair, 0, "add.val");
+    llvm::Value* ovFlag = builder->CreateExtractValue(resPair, 1, "add.ov.flag");
+
+    llvm::BasicBlock* failBB = llvm::BasicBlock::Create(context, "add.ov.fail", currentFunction);
+    llvm::BasicBlock* okBB = llvm::BasicBlock::Create(context, "add.ov.ok", currentFunction);
+    builder->CreateCondBr(ovFlag, failBB, okBB);
+
+    builder->SetInsertPoint(failBB);
+    emitRuntimePanicTrap("integer addition overflow", "add.ov");
+
+    builder->SetInsertPoint(okBB);
+    (void)span;
+    return sum;
+}
+
+llvm::Value* CodeGen::emitSubOverflowCheck(llvm::Value* lhs, llvm::Value* rhs, bool isSigned, const Span& span) {
+    if (!lhs || !rhs || !lhs->getType()->isIntegerTy() || !currentFunction || !builder->GetInsertBlock()) {
+        return nullptr;
+    }
+    llvm::Type* intTy = lhs->getType();
+    if (rhs->getType() != intTy) {
+        rhs = builder->CreateIntCast(rhs, intTy, isSigned, "sub.ov.cast");
+    }
+    const llvm::Intrinsic::ID intrId = isSigned ? llvm::Intrinsic::ssub_with_overflow : llvm::Intrinsic::usub_with_overflow;
+#if defined(LLVM_VERSION_MAJOR) && LLVM_VERSION_MAJOR >= 20
+    llvm::Function* ovFn = llvm::Intrinsic::getOrInsertDeclaration(module.get(), intrId, {intTy});
+#else
+    llvm::Function* ovFn = llvm::Intrinsic::getDeclaration(module.get(), intrId, {intTy});
+#endif
+    if (!ovFn) {
+        return builder->CreateSub(lhs, rhs, "sub");
+    }
+    llvm::Value* resPair = builder->CreateCall(ovFn, {lhs, rhs}, "sub.ov.res");
+    llvm::Value* diff = builder->CreateExtractValue(resPair, 0, "sub.val");
+    llvm::Value* ovFlag = builder->CreateExtractValue(resPair, 1, "sub.ov.flag");
+
+    llvm::BasicBlock* failBB = llvm::BasicBlock::Create(context, "sub.ov.fail", currentFunction);
+    llvm::BasicBlock* okBB = llvm::BasicBlock::Create(context, "sub.ov.ok", currentFunction);
+    builder->CreateCondBr(ovFlag, failBB, okBB);
+
+    builder->SetInsertPoint(failBB);
+    emitRuntimePanicTrap("integer subtraction overflow", "sub.ov");
+
+    builder->SetInsertPoint(okBB);
+    (void)span;
+    return diff;
+}
+
+llvm::Value* CodeGen::emitMulOverflowCheck(llvm::Value* lhs, llvm::Value* rhs, bool isSigned, const Span& span) {
+    if (!lhs || !rhs || !lhs->getType()->isIntegerTy() || !currentFunction || !builder->GetInsertBlock()) {
+        return nullptr;
+    }
+    llvm::Type* intTy = lhs->getType();
+    if (rhs->getType() != intTy) {
+        rhs = castValueToType(rhs, makeBuiltinTypeInfo("i64"), makeBuiltinTypeInfo("i64"), span, true);
+        if (rhs->getType() != intTy) {
+            rhs = builder->CreateTruncOrBitCast(rhs, intTy, "mul.ov.cast");
+        }
+    }
+    const llvm::Intrinsic::ID intrId = isSigned ? llvm::Intrinsic::smul_with_overflow : llvm::Intrinsic::umul_with_overflow;
+#if defined(LLVM_VERSION_MAJOR) && LLVM_VERSION_MAJOR >= 20
+    llvm::Function* ovFn = llvm::Intrinsic::getOrInsertDeclaration(module.get(), intrId, {intTy});
+#else
+    llvm::Function* ovFn = llvm::Intrinsic::getDeclaration(module.get(), intrId, {intTy});
+#endif
+    if (!ovFn) {
+        return builder->CreateMul(lhs, rhs, "mul");
+    }
+    llvm::Value* resPair = builder->CreateCall(ovFn, {lhs, rhs}, "mul.ov.res");
+    llvm::Value* prod = builder->CreateExtractValue(resPair, 0, "mul.val");
+    llvm::Value* ovFlag = builder->CreateExtractValue(resPair, 1, "mul.ov.flag");
+
+    llvm::BasicBlock* failBB = llvm::BasicBlock::Create(context, "mul.ov.fail", currentFunction);
+    llvm::BasicBlock* okBB = llvm::BasicBlock::Create(context, "mul.ov.ok", currentFunction);
+    builder->CreateCondBr(ovFlag, failBB, okBB);
+
+    builder->SetInsertPoint(failBB);
+    emitRuntimePanicTrap("integer multiplication overflow", "mul.ov");
+
+    builder->SetInsertPoint(okBB);
+    return prod;
+}
+
+llvm::Value* CodeGen::maskShiftAmount(llvm::Value* shiftAmt, llvm::Type* targetIntTy) {
+    if (!shiftAmt || !targetIntTy || !targetIntTy->isIntegerTy()) return shiftAmt;
+    if (shiftAmt->getType() != targetIntTy) {
+        shiftAmt = castValueToType(shiftAmt, makeBuiltinTypeInfo("i64"), makeBuiltinTypeInfo("i64"), currentSpan, true);
+        if (shiftAmt->getType() != targetIntTy) {
+            shiftAmt = builder->CreateTruncOrBitCast(shiftAmt, targetIntTy, "sh.cast");
+        }
+    }
+    const unsigned bw = targetIntTy->getIntegerBitWidth();
+    if (bw == 0) return shiftAmt;
+    llvm::Value* mask = llvm::ConstantInt::get(targetIntTy, bw - 1ULL, false);
+    return builder->CreateAnd(shiftAmt, mask, "sh.mask");
+}
+
+llvm::Value* CodeGen::emitCompoundAssignmentOp(
+    const std::string& op,
+    llvm::Value* lhsVal,
+    const TypeInfo& lhsTy,
+    llvm::Value* rhsVal,
+    const TypeInfo& rhsTy,
+    const Span& span
+) {
+    if (!lhsVal || !rhsVal || !requireInsertBlock(span, "emitCompoundAssignmentOp")) {
+        return rhsVal;
+    }
+
+    std::string baseOp = op;
+    if (baseOp.size() >= 2 && baseOp.back() == '=') {
+        baseOp.pop_back();
+    }
+
+    if (lhsTy.isStringType() && rhsTy.isStringType() && baseOp == "+") {
+        llvm::Value* concatRes = emitStringConcat(lhsVal, rhsVal);
+        emitFreeIfTempString(lhsVal);
+        emitFreeIfTempString(rhsVal);
+        return concatRes;
+    }
+
+    if (lhsTy.isPointer() && rhsTy.isIntegerLike() && rhsTy.kind != TypeInfo::Kind::Bool &&
+        (baseOp == "+" || baseOp == "-")) {
+        llvm::Value* idx = castValueToType(rhsVal, rhsTy, makeBuiltinTypeInfo("isize"), span, true);
+        TypeInfo elemTy = lhsTy.derefOnce();
+        llvm::Type* llvmElemTy = resolveLLVMType(elemTy);
+        if (!llvmElemTy || llvmElemTy->isVoidTy()) llvmElemTy = getInt8Type();
+        if (baseOp == "+") {
+            return builder->CreateGEP(llvmElemTy, lhsVal, {idx}, "ptr.add.assign");
+        }
+        llvm::Value* negIdx = emitSubOverflowCheck(llvm::Constant::getNullValue(idx->getType()), idx, true, span);
+        return builder->CreateGEP(llvmElemTy, lhsVal, {negIdx}, "ptr.sub.assign");
+    }
+
+    llvm::Value* rhsCoerced = castValueToType(rhsVal, rhsTy, lhsTy, span);
+    llvm::Type* ty = lhsVal->getType();
+
+    if (ty->isFloatingPointTy()) {
+        if (baseOp == "+") return builder->CreateFAdd(lhsVal, rhsCoerced, "fadd.assign");
+        if (baseOp == "-") return builder->CreateFSub(lhsVal, rhsCoerced, "fsub.assign");
+        if (baseOp == "*") return builder->CreateFMul(lhsVal, rhsCoerced, "fmul.assign");
+        if (baseOp == "/") {
+            llvm::Value* isZero = builder->CreateFCmpOEQ(rhsCoerced, llvm::Constant::getNullValue(ty), "fdiv.zero");
+            llvm::BasicBlock* failBB = llvm::BasicBlock::Create(context, "fdiv.assign.fail", currentFunction);
+            llvm::BasicBlock* okBB = llvm::BasicBlock::Create(context, "fdiv.assign.ok", currentFunction);
+            builder->CreateCondBr(isZero, failBB, okBB);
+            builder->SetInsertPoint(failBB);
+            emitRuntimePanicTrap("floating-point division by zero", "fdiv.assign");
+            builder->SetInsertPoint(okBB);
+            return builder->CreateFDiv(lhsVal, rhsCoerced, "fdiv.assign");
+        }
+        reportErrorAt("C005", "Unsupported floating-point compound assignment operator '" + op + "'", span);
+        return lhsVal;
+    }
+
+    if (ty->isIntegerTy()) {
+        const bool isSigned = isSignedIntType(lhsTy);
+        if (baseOp == "+") return emitAddOverflowCheck(lhsVal, rhsCoerced, isSigned, span);
+        if (baseOp == "-") return emitSubOverflowCheck(lhsVal, rhsCoerced, isSigned, span);
+        if (baseOp == "*") return emitMulOverflowCheck(lhsVal, rhsCoerced, isSigned, span);
+        if (baseOp == "/") {
+            emitDivRemSafetyChecks("/", lhsVal, rhsCoerced, isSigned, span);
+            return isSigned ? builder->CreateSDiv(lhsVal, rhsCoerced, "sdiv.assign")
+                            : builder->CreateUDiv(lhsVal, rhsCoerced, "udiv.assign");
+        }
+        if (baseOp == "%") {
+            emitDivRemSafetyChecks("%", lhsVal, rhsCoerced, isSigned, span);
+            return isSigned ? builder->CreateSRem(lhsVal, rhsCoerced, "srem.assign")
+                            : builder->CreateURem(lhsVal, rhsCoerced, "urem.assign");
+        }
+        if (baseOp == "&") return builder->CreateAnd(lhsVal, rhsCoerced, "band.assign");
+        if (baseOp == "|") return builder->CreateOr(lhsVal, rhsCoerced, "bor.assign");
+        if (baseOp == "^") return builder->CreateXor(lhsVal, rhsCoerced, "bxor.assign");
+        if (baseOp == "<<") {
+            llvm::Value* shAmt = maskShiftAmount(rhsCoerced, ty);
+            return builder->CreateShl(lhsVal, shAmt, "shl.assign");
+        }
+        if (baseOp == ">>") {
+            llvm::Value* shAmt = maskShiftAmount(rhsCoerced, ty);
+            return isSigned ? builder->CreateAShr(lhsVal, shAmt, "ashr.assign")
+                            : builder->CreateLShr(lhsVal, shAmt, "lshr.assign");
+        }
+    }
+
+    reportErrorAt("C005", "Unsupported compound assignment operator '" + op + "'", span);
+    return lhsVal;
+}
+
+std::string CodeGen::applyModulePrefix(const std::string& name) const {
+    if (name.empty() || name == "main" || currentModulePrefix.empty()) {
+        return name;
+    }
+    const std::string pref = currentModulePrefix + "__";
+    if (name.rfind(pref, 0) == 0) {
+        return name;
+    }
+    return pref + name;
+}
+
+std::string CodeGen::mangleSymbolName(const std::string& baseName) const {
+    if (baseName.empty() || baseName == "main") {
+        return baseName;
+    }
+    const std::string prefixed = applyModulePrefix(baseName);
+    if (isReservedLibcSymbol(prefixed)) {
+        return "stobx_" + prefixed;
+    }
+    return prefixed;
+}
+
+std::string CodeGen::methodSymbolName(const std::string& ownerType, const std::string& methodName) const {
+    if (ownerType.empty()) {
+        return mangleSymbolName(methodName);
+    }
+    const std::string combined = ownerType + "__" + methodName;
+    if (isReservedLibcSymbol(combined)) {
+        return "stobx_" + combined;
+    }
+    return combined;
+}
+
+std::vector<std::string> CodeGen::getPathCandidates(const std::vector<std::string>& path) const {
+    std::vector<std::string> out;
+    if (path.empty()) return out;
+    const std::string joined = joinPath(path, "__");
+
+    if (!currentModulePrefix.empty()) {
+        const std::string pref = currentModulePrefix + "__" + joined;
+        out.push_back(pref);
+    }
+
+    const auto it = importedModules.find(path.front());
+    if (it != importedModules.end()) {
+        std::string aliased = it->second;
+        for (std::size_t i = 1; i < path.size(); ++i) {
+            aliased += "__" + path[i];
+        }
+        if (std::find(out.begin(), out.end(), aliased) == out.end()) {
+            out.push_back(aliased);
+        }
+    }
+
+    if (std::find(out.begin(), out.end(), joined) == out.end()) {
+        out.push_back(joined);
+    }
+    return out;
+}
+
+CodeGen::StructLayoutInfo* CodeGen::findStructLayout(const std::string& rawName) {
+    if (!currentModulePrefix.empty()) {
+        const std::string pref = applyModulePrefix(rawName);
+        auto prefIt = structLayouts.find(pref);
+        if (prefIt != structLayouts.end()) return &prefIt->second;
+    }
+    auto directIt = structLayouts.find(rawName);
+    if (directIt != structLayouts.end()) return &directIt->second;
+
+    auto aliasIt = structLayoutAliases.find(rawName);
+    if (aliasIt != structLayoutAliases.end()) {
+        auto it = structLayouts.find(aliasIt->second);
+        if (it != structLayouts.end()) return &it->second;
+    }
+    return nullptr;
+}
+
+const CodeGen::StructLayoutInfo* CodeGen::findStructLayout(const std::string& rawName) const {
+    if (!currentModulePrefix.empty()) {
+        const std::string pref = applyModulePrefix(rawName);
+        auto prefIt = structLayouts.find(pref);
+        if (prefIt != structLayouts.end()) return &prefIt->second;
+    }
+    auto directIt = structLayouts.find(rawName);
+    if (directIt != structLayouts.end()) return &directIt->second;
+
+    auto aliasIt = structLayoutAliases.find(rawName);
+    if (aliasIt != structLayoutAliases.end()) {
+        auto it = structLayouts.find(aliasIt->second);
+        if (it != structLayouts.end()) return &it->second;
+    }
+    return nullptr;
+}
+
+void CodeGen::registerStructOrUnionStub(
+    const std::string& rawName,
+    bool isUnion,
+    const std::vector<StructFieldDecl>& fields,
+    const Span& span
+) {
+    const std::string fullName = applyModulePrefix(rawName);
+    if (structLayouts.count(fullName) != 0) {
+        reportErrorAt("C013", "Duplicate struct/union declaration '" + rawName + "'", span);
+        return;
+    }
+    {
+        std::unordered_set<std::string> seen;
+        for (const auto& f : fields) {
+            if (!seen.insert(f.name).second) {
+                reportErrorAt("C013", "Duplicate field '" + f.name + "' in '" + rawName + "'", span);
             }
         }
+    }
+    llvm::StructType* st = llvm::StructType::create(context, fullName);
+    StructLayoutInfo info;
+    info.name = fullName;
+    info.modulePrefix = currentModulePrefix;
+    info.isUnion = isUnion;
+    info.bodyFinalized = false;
+    info.finalizing = false;
+    info.llvmStructType = st;
+    info.rawFields = fields;
 
-        if (!structTy && !structName.empty()) {
-            const auto stIt = structTable.find(structName);
-            if (stIt != structTable.end()) {
-                structTy = stIt->second.llvmType;
-            } else {
-                const std::string prefixed = applyModulePrefix(structName);
-                const auto prefIt = structTable.find(prefixed);
-                if (prefIt != structTable.end()) {
-                    structName = prefixed;
-                    structTy = prefIt->second.llvmType;
-                } else {
-                    structTy = llvm::StructType::getTypeByName(*context, structName);
-                    if (!structTy) {
-                        structTy = llvm::StructType::getTypeByName(*context, prefixed);
-                        if (structTy) {
-                            structName = prefixed;
+    TypeInfo nominal;
+    nominal.kind = isUnion ? TypeInfo::Kind::Union : TypeInfo::Kind::Struct;
+    nominal.name = fullName;
+    info.typeId = assignTypeId(nominal);
+
+    structLayouts[fullName] = std::move(info);
+    if (fullName != rawName && structLayoutAliases.count(rawName) == 0) {
+        structLayoutAliases[rawName] = fullName;
+    }
+}
+
+void CodeGen::finalizeStructOrUnionBody(const std::string& rawName, const Span& span) {
+    StructLayoutInfo* sl = findStructLayout(rawName);
+    if (!sl || sl->bodyFinalized || !sl->llvmStructType) {
+        return;
+    }
+    PrefixGuard prefixGuard(currentModulePrefix, sl->modulePrefix);
+    if (sl->finalizing) {
+        reportErrorAt("C006", "Recursive by-value struct/union '" + sl->name + "' has infinite layout", span);
+        if (sl->llvmStructType->isOpaque()) {
+            sl->llvmStructType->setBody({getInt8Type()}, false);
+        }
+        sl->finalizing = false;
+        sl->bodyFinalized = true;
+        return;
+    }
+
+    sl->finalizing = true;
+    sl->fieldNames.clear();
+    sl->fieldTypes.clear();
+    sl->fieldIndexMap.clear();
+
+    std::unordered_set<std::string> visited{sl->name};
+    std::vector<llvm::Type*> memberTypes;
+    uint64_t maxUnionBytes = 1;
+    unsigned maxUnionAlign = 1;
+
+    for (std::size_t i = 0; i < sl->rawFields.size(); ++i) {
+        const auto& rf = sl->rawFields[i];
+        const Span fSpan = span;
+        TypeInfo ft = resolveTypeSpec(rf.type, "i64", fSpan);
+        ft.isMutable = rf.type.isMutable;
+        if (checkStructForRecursiveValue(sl->name, ft, visited, fSpan)) {
+            ft = makeBuiltinTypeInfo("i8");
+        } else if (!ft.isPointer() && !ft.isArray && (ft.kind == TypeInfo::Kind::Struct || ft.kind == TypeInfo::Kind::Union)) {
+            finalizeStructOrUnionBody(ft.name, fSpan);
+        }
+        llvm::Type* llvmFT = resolveLLVMType(ft);
+        if (!llvmFT || llvmFT->isVoidTy()) {
+            llvmFT = getInt8Type();
+        }
+        sl->fieldNames.push_back(rf.name);
+        sl->fieldTypes.push_back(ft);
+        sl->fieldIndexMap[rf.name] = static_cast<unsigned>(i);
+
+        if (sl->isUnion) {
+            const llvm::DataLayout& dl = module->getDataLayout();
+            const uint64_t sz = dl.getTypeAllocSize(llvmFT);
+            const unsigned al = static_cast<unsigned>(dl.getABITypeAlign(llvmFT).value());
+            if (sz > maxUnionBytes) maxUnionBytes = sz;
+            if (al > maxUnionAlign) maxUnionAlign = al;
+        } else {
+            memberTypes.push_back(llvmFT);
+        }
+    }
+
+    if (sl->llvmStructType->isOpaque()) {
+        if (sl->isUnion) {
+            llvm::Type* unitTy = getInt8Type();
+            uint64_t count = maxUnionBytes;
+            if (maxUnionAlign >= 8) {
+                unitTy = getInt64Type();
+                count = (maxUnionBytes + 7ULL) / 8ULL;
+            } else if (maxUnionAlign >= 4) {
+                unitTy = getInt32Type();
+                count = (maxUnionBytes + 3ULL) / 4ULL;
+            } else if (maxUnionAlign >= 2) {
+                unitTy = getInt16Type();
+                count = (maxUnionBytes + 1ULL) / 2ULL;
+            }
+            if (count == 0) count = 1;
+            sl->llvmStructType->setBody({llvm::ArrayType::get(unitTy, count)}, false);
+        } else {
+            if (memberTypes.empty()) {
+                memberTypes.push_back(getInt8Type());
+            }
+            sl->llvmStructType->setBody(memberTypes, false);
+        }
+    }
+
+    sl->finalizing = false;
+    sl->bodyFinalized = true;
+}
+
+void CodeGen::registerEnumDecl(const EnumDeclASTNode& node) {
+    const std::string fullName = applyModulePrefix(node.name);
+    if (enumValues.count(fullName) != 0) {
+        reportErrorAt("C013", "Duplicate enum declaration '" + node.name + "'", node.span);
+        return;
+    }
+    {
+        std::unordered_set<std::string> seen;
+        for (const auto& v : node.variants) {
+            if (!seen.insert(v).second) {
+                reportErrorAt("C013", "Duplicate variant '" + v + "' in enum '" + node.name + "'", node.span);
+            }
+        }
+    }
+    std::unordered_map<std::string, int64_t> vals;
+    for (std::size_t i = 0; i < node.variants.size(); ++i) {
+        vals[node.variants[i]] = static_cast<int64_t>(i);
+    }
+    enumValues[fullName] = std::move(vals);
+
+    TypeInfo nominal;
+    nominal.kind = TypeInfo::Kind::Enum;
+    nominal.name = fullName;
+    nominal.bitWidth = 32;
+    enumTypeIds[fullName] = assignTypeId(nominal);
+
+    if (fullName != node.name && enumValueAliases.count(node.name) == 0) {
+        enumValueAliases[node.name] = fullName;
+    }
+}
+
+llvm::Constant* CodeGen::evaluateConstantExpr(ASTNode* expr, const TypeInfo& targetHint, TypeInfo* outTy, bool allowExplicitCast) {
+    if (!expr) return nullptr;
+    ConstEvalDepthGuard depthGuard(constEvalDepth, kMaxConstEvalDepth);
+    if (!depthGuard.ok) {
+        reportErrorAt("C000", "Constant expression evaluation depth exceeded", expr->span);
+        return nullptr;
+    }
+
+    if (auto* num = dynamic_cast<NumberASTNode*>(expr)) {
+        const bool isFloat = num->literalKind == TokenType::FLOAT_LITERAL ||
+                             num->value.find('.') != std::string::npos ||
+                             targetHint.isFloatType();
+        if (isFloat) {
+            double dv = 0.0;
+            if (!parseFloatLiteral(num->value, dv)) return nullptr;
+            TypeInfo ft = (targetHint.isFloatType() && targetHint.bitWidth == 32)
+                ? makeBuiltinTypeInfo("f32")
+                : makeBuiltinTypeInfo("f64");
+            if (outTy) *outTy = ft;
+            return llvm::ConstantFP::get(resolveLLVMType(ft), dv);
+        }
+
+        uint64_t mag = 0;
+        bool neg = false;
+        if (!parseIntLiteral(num->value, mag, neg)) return nullptr;
+
+        const bool hintIsInt = (targetHint.isSignedIntType() || targetHint.isUnsignedIntType() ||
+                               (targetHint.kind == TypeInfo::Kind::Char && targetHint.pointerDepth == 0 && !targetHint.isArray));
+        TypeInfo intTy = hintIsInt
+            ? targetHint
+            : makeBuiltinTypeInfo((!neg && mag > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) ? "u64" : "i64");
+        llvm::Type* llvmIntTy = resolveLLVMType(intTy);
+        if (!llvmIntTy || !llvmIntTy->isIntegerTy()) {
+            intTy = makeBuiltinTypeInfo("i64");
+            llvmIntTy = getInt64Type();
+        }
+        if (outTy) *outTy = intTy;
+        const unsigned bw = llvmIntTy->getIntegerBitWidth();
+        if (!literalFitsInt(mag, neg, bw, isSignedIntType(intTy))) {
+            reportWarningAt("W002", "Integer literal '" + num->value + "' does not fit in '" +
+                intTy.toString() + "' and will be truncated", num->span);
+        }
+        const uint64_t bits = neg ? (0ULL - mag) : mag;
+        return llvm::ConstantInt::get(context, llvm::APInt(64, bits).zextOrTrunc(bw));
+    }
+
+    if (auto* bl = dynamic_cast<BoolLiteralASTNode*>(expr)) {
+        if (outTy) *outTy = makeBuiltinTypeInfo("bool");
+        return llvm::ConstantInt::get(getBoolType(), bl->value ? 1ULL : 0ULL, false);
+    }
+
+    if (auto* ch = dynamic_cast<CharLiteralASTNode*>(expr)) {
+        const std::string body = (ch->value.size() >= 2 && ch->value.front() == '\'' && ch->value.back() == '\'')
+            ? ch->value.substr(1, ch->value.size() - 2)
+            : ch->value;
+        const unsigned char c = decodeCharEscape(body);
+        if (outTy) *outTy = makeBuiltinTypeInfo("char");
+        return llvm::ConstantInt::get(getCharType(), static_cast<uint64_t>(c), false);
+    }
+
+    if (dynamic_cast<NullLiteralASTNode*>(expr)) {
+        if (outTy) *outTy = makeBuiltinTypeInfo("void").pointerTo(false);
+        return llvm::ConstantPointerNull::get(getPtrType());
+    }
+
+    if (auto* str = dynamic_cast<StringASTNode*>(expr)) {
+        const std::string unq = decodeStringEscapesCharByChar(stripQuotes(str->value));
+        llvm::GlobalVariable* gv = getOrCreateStringLiteral(unq);
+        if (outTy) *outTy = makeBuiltinTypeInfo("string");
+        llvm::Constant* zero = llvm::ConstantInt::get(getIntPtrType(), 0);
+        return llvm::ConstantExpr::getInBoundsGetElementPtr(gv->getValueType(), gv, llvm::ArrayRef<llvm::Constant*>{zero, zero});
+    }
+
+    if (auto* sc = dynamic_cast<ScopeResolutionASTNode*>(expr)) {
+        if (sc->path.size() >= 2) {
+            std::vector<std::string> enumParts(sc->path.begin(), sc->path.end() - 1);
+            const std::string variantName = sc->path.back();
+            for (const auto& ec : getPathCandidates(enumParts)) {
+                std::string canonicalEnum = ec;
+                if (enumValues.count(canonicalEnum) == 0) {
+                    auto aliasIt = enumValueAliases.find(ec);
+                    if (aliasIt != enumValueAliases.end()) canonicalEnum = aliasIt->second;
+                }
+                const auto eIt = enumValues.find(canonicalEnum);
+                if (eIt != enumValues.end()) {
+                    const auto vIt = eIt->second.find(variantName);
+                    if (vIt != eIt->second.end()) {
+                        TypeInfo et;
+                        et.kind = TypeInfo::Kind::Enum;
+                        et.name = canonicalEnum;
+                        et.bitWidth = 32;
+                        if (enumTypeIds.count(canonicalEnum)) et.id = enumTypeIds.at(canonicalEnum);
+                        else et.id = assignTypeId(et);
+                        if (outTy) *outTy = et;
+                        return llvm::ConstantInt::get(getInt32Type(), static_cast<uint64_t>(vIt->second), true);
+                    }
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    if (auto* sz = dynamic_cast<SizeOfASTNode*>(expr)) {
+        llvm::Type* targetLLVM = nullptr;
+        if (sz->isTypeTarget) {
+            TypeInfo ty = resolveTypeSpec(sz->targetType, {}, sz->span);
+            if (!ty.isPointer() && !ty.isArray && (ty.kind == TypeInfo::Kind::Struct || ty.kind == TypeInfo::Kind::Union)) {
+                finalizeStructOrUnionBody(ty.name, sz->span);
+            }
+            targetLLVM = resolveLLVMType(ty);
+        } else if (sz->targetExpr) {
+            return nullptr;
+        }
+        if (!targetLLVM || targetLLVM->isVoidTy()) {
+            targetLLVM = getInt8Type();
+        }
+        uint64_t bytes = 0;
+        if (!checkedByteSize(targetLLVM, bytes, sz->span)) return nullptr;
+        TypeInfo sizeTy = makeBuiltinTypeInfo("usize");
+        if (outTy) *outTy = sizeTy;
+        return llvm::ConstantInt::get(getIntPtrType(), bytes, false);
+    }
+
+    if (auto* castN = dynamic_cast<CastASTNode*>(expr)) {
+        TypeInfo srcTy;
+        llvm::Constant* srcC = evaluateConstantExpr(castN->expression.get(), TypeInfo{}, &srcTy, false);
+        if (!srcC) return nullptr;
+        TypeInfo dstTy = resolveTypeSpec(castN->targetType, {}, castN->span);
+        if (outTy) *outTy = dstTy;
+        llvm::Type* dstLLVM = resolveLLVMType(dstTy);
+        if (!dstLLVM || dstLLVM->isVoidTy()) return nullptr;
+        if (srcC->getType() == dstLLVM) return srcC;
+
+        if (dstLLVM->isIntegerTy(1)) {
+            if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(srcC)) {
+                return llvm::ConstantInt::get(getBoolType(), !ci->isZero() ? 1ULL : 0ULL, false);
+            }
+            if (auto* cfp = llvm::dyn_cast<llvm::ConstantFP>(srcC)) {
+                return llvm::ConstantInt::get(getBoolType(), !cfp->isZero() ? 1ULL : 0ULL, false);
+            }
+            if (llvm::isa<llvm::ConstantPointerNull>(srcC)) {
+                return llvm::ConstantInt::get(getBoolType(), 0ULL, false);
+            }
+        }
+        if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(srcC)) {
+            if (dstLLVM->isIntegerTy()) {
+                const unsigned dstBits = dstLLVM->getIntegerBitWidth();
+                const llvm::APInt adjusted = (isSignedIntType(srcTy) || srcTy.kind == TypeInfo::Kind::Enum)
+                    ? ci->getValue().sextOrTrunc(dstBits)
+                    : ci->getValue().zextOrTrunc(dstBits);
+                return llvm::ConstantInt::get(dstLLVM, adjusted);
+            }
+            if (dstLLVM->isFloatingPointTy()) {
+                const double dv = (isSignedIntType(srcTy) || srcTy.kind == TypeInfo::Kind::Enum)
+                    ? static_cast<double>(ci->getSExtValue())
+                    : static_cast<double>(ci->getZExtValue());
+                return llvm::ConstantFP::get(dstLLVM, dv);
+            }
+            if (dstLLVM->isPointerTy()) {
+                return llvm::ConstantExpr::getIntToPtr(ci, dstLLVM);
+            }
+        }
+        if (auto* cfp = llvm::dyn_cast<llvm::ConstantFP>(srcC)) {
+            if (dstLLVM->isFloatingPointTy()) {
+                return llvm::ConstantFP::get(dstLLVM, cfp->getValueAPF().convertToDouble());
+            }
+            if (dstLLVM->isIntegerTy()) {
+                const double dv = cfp->getValueAPF().convertToDouble();
+                const unsigned bw = dstLLVM->getIntegerBitWidth();
+                const uint64_t bits = fpToIntSat(dv, isSignedIntType(dstTy), bw);
+                return llvm::ConstantInt::get(context, llvm::APInt(64, bits).zextOrTrunc(bw));
+            }
+        }
+        if (srcC->getType()->isPointerTy() && dstLLVM->isIntegerTy()) {
+            return llvm::ConstantExpr::getPtrToInt(srcC, dstLLVM);
+        }
+        if (srcC->getType()->isPointerTy() && dstLLVM->isPointerTy()) {
+            return llvm::ConstantExpr::getBitCast(srcC, dstLLVM);
+        }
+        (void)allowExplicitCast;
+        return nullptr;
+    }
+
+    if (auto* un = dynamic_cast<UnaryASTNode*>(expr)) {
+        if (un->op == "-") {
+            if (auto* num = dynamic_cast<NumberASTNode*>(un->operand.get())) {
+                if (num->literalKind != TokenType::FLOAT_LITERAL && num->value.find('.') == std::string::npos) {
+                    uint64_t mag = 0;
+                    bool neg = false;
+                    if (parseIntLiteral(num->value, mag, neg)) {
+                        const bool combNeg = !neg;
+                        const bool hintIsInt = (targetHint.isSignedIntType() || targetHint.isUnsignedIntType() ||
+                                               (targetHint.kind == TypeInfo::Kind::Char && targetHint.pointerDepth == 0 && !targetHint.isArray));
+                        TypeInfo intTy = hintIsInt ? targetHint : makeBuiltinTypeInfo("i64");
+                        llvm::Type* llvmIntTy = resolveLLVMType(intTy);
+                        if (!llvmIntTy || !llvmIntTy->isIntegerTy()) {
+                            intTy = makeBuiltinTypeInfo("i64");
+                            llvmIntTy = getInt64Type();
                         }
+                        if (outTy) *outTy = intTy;
+                        const unsigned bw = llvmIntTy->getIntegerBitWidth();
+                        if (!literalFitsInt(mag, combNeg, bw, isSignedIntType(intTy))) {
+                            reportWarningAt("W002", "Integer literal does not fit in '" +
+                                intTy.toString() + "' and will be truncated", un->span);
+                        }
+                        const uint64_t bits = combNeg ? (0ULL - mag) : mag;
+                        return llvm::ConstantInt::get(context, llvm::APInt(64, bits).zextOrTrunc(bw));
                     }
                 }
             }
         }
 
-        if (!structTy) {
-            throw std::runtime_error("Field access on non-struct type");
+        TypeInfo subTy;
+        llvm::Constant* subC = evaluateConstantExpr(un->operand.get(), targetHint, &subTy, allowExplicitCast);
+        if (!subC) return nullptr;
+        if (un->op == "+") {
+            if (outTy) *outTy = subTy;
+            return subC;
         }
-
-        const std::string lookupName = (!structName.empty() && structTable.count(structName))
-            ? structName
-            : structTy->getName().str();
-        const auto stIt = structTable.find(lookupName);
-        if (stIt == structTable.end()) {
-            throw std::runtime_error("Unregistered struct type: " + lookupName);
-        }
-
-        const auto fIt = stIt->second.fieldIndices.find(fieldNode->field);
-        if (fIt == stIt->second.fieldIndices.end()) {
-            std::vector<std::string> fieldNames;
-            fieldNames.reserve(stIt->second.fieldIndices.size());
-            for (const auto& fkv : stIt->second.fieldIndices) {
-                fieldNames.push_back(fkv.first);
+        if (un->op == "-") {
+            if (auto* cfp = llvm::dyn_cast<llvm::ConstantFP>(subC)) {
+                if (outTy) *outTy = subTy;
+                llvm::APFloat val = cfp->getValueAPF();
+                val.changeSign();
+                return llvm::ConstantFP::get(context, val);
             }
-            recordDiag(CodeGenDiag::makeInvalidFieldAccess(
-                diagFilePath_,
-                lookupName,
-                fieldNode->field,
-                fieldNames,
-                nodeLine(fieldNode),
-                nodeCol(fieldNode),
-                diagSourceText_
-            ));
-            throw std::runtime_error("Unknown field '" + fieldNode->field + "' in struct");
-        }
-
-        const std::string fieldTypeName = (fIt->second < stIt->second.fieldTypeNames.size())
-            ? stIt->second.fieldTypeNames[fIt->second]
-            : std::string("i64");
-
-        if (outTypeName) {
-            *outTypeName = fieldTypeName;
-        }
-        if (outPointeeTypeName) {
-            *outPointeeTypeName = inferPointeeTypeName(fieldTypeName);
-        }
-        if (outIsString) {
-            *outIsString = isStringTypeName(fieldTypeName);
-        }
-
-        const unsigned gepIdx = stIt->second.isUnion ? 0u : fIt->second;
-        llvm::Value* rawSlotPtr = builder->CreateStructGEP(
-            structTy,
-            basePtr,
-            gepIdx,
-            fieldNode->field + ".ptr"
-        );
-
-        if (stIt->second.isUnion && rawSlotPtr->getType() != builder->getPtrTy()) {
-            rawSlotPtr = builder->CreateBitCast(rawSlotPtr, builder->getPtrTy(), "union.slot.ptr");
-        }
-
-        return rawSlotPtr;
-    }
-
-    if (auto* idxNode = dynamic_cast<IndexASTNode*>(node)) {
-        llvm::Value* idxVal = generateExpression(idxNode->index.get());
-        if (!idxVal->getType()->isIntegerTy()) {
-            throw std::runtime_error("Array index must be an integer");
-        }
-
-        std::string targetTypeName;
-        std::string targetPointeeTypeName;
-        bool targetIsString = false;
-
-        if (auto* targetVar = dynamic_cast<VariableASTNode*>(idxNode->target.get())) {
-            const VariableInfo* info = findVariable(targetVar->name);
-            if (!info || !info->allocation) {
-                recordDiag(CodeGenDiag::makeUndefinedVariable(
-                    diagFilePath_,
-                    targetVar->name,
-                    collectVisibleVariableNames(),
-                    nodeLine(targetVar),
-                    nodeCol(targetVar),
-                    diagSourceText_
-                ));
-                throw std::runtime_error("Unknown array variable: " + targetVar->name);
+            if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(subC)) {
+                if (outTy) *outTy = subTy;
+                return llvm::ConstantInt::get(ci->getType(), -ci->getValue());
             }
-            targetTypeName = info->typeName;
-            targetPointeeTypeName = !info->pointeeTypeName.empty()
-                ? info->pointeeTypeName
-                : inferPointeeTypeName(info->typeName);
-            targetIsString = info->isString;
-
-            llvm::Type* allocatedTy = info->allocation->getAllocatedType();
-            if (auto* arrTy = llvm::dyn_cast<llvm::ArrayType>(allocatedTy)) {
-                const std::string elemTypeName = targetPointeeTypeName.empty()
-                    ? inferTypeNameFromLLVMType(arrTy->getElementType())
-                    : targetPointeeTypeName;
-                if (outTypeName) {
-                    *outTypeName = elemTypeName;
-                }
-                if (outPointeeTypeName) {
-                    *outPointeeTypeName = inferPointeeTypeName(elemTypeName);
-                }
-                if (outIsString) {
-                    *outIsString = isStringTypeName(elemTypeName);
-                }
-                return builder->CreateGEP(
-                    arrTy,
-                    info->allocation,
-                    {builder->getInt64(0), idxVal},
-                    "arridx.ptr"
-                );
-            }
-
-            if (allocatedTy->isPointerTy()) {
-                llvm::Value* ptrVal = builder->CreateLoad(allocatedTy, info->allocation, "ptrload");
-                llvm::Type* elemTy = getTypeFromName(targetPointeeTypeName, idxNode);
-                if (elemTy->isVoidTy()) {
-                    elemTy = builder->getInt8Ty();
-                    targetPointeeTypeName = "i8";
-                }
-                if (outTypeName) {
-                    *outTypeName = targetPointeeTypeName;
-                }
-                if (outPointeeTypeName) {
-                    *outPointeeTypeName = inferPointeeTypeName(targetPointeeTypeName);
-                }
-                if (outIsString) {
-                    *outIsString = isStringTypeName(targetPointeeTypeName);
-                }
-                return builder->CreateGEP(elemTy, ptrVal, idxVal, "ptridx.ptr");
-            }
+            return nullptr;
         }
-
-        llvm::Value* targetVal = generateExpression(
-            idxNode->target.get(),
-            &targetTypeName,
-            &targetIsString
-        );
-        if (targetVal->getType()->isPointerTy()) {
-            const std::string elemTypeName = targetIsString
-                ? std::string("char")
-                : inferPointeeTypeName(targetTypeName);
-            llvm::Type* elemTy = getTypeFromName(elemTypeName, idxNode);
-            if (elemTy->isVoidTy()) {
-                elemTy = builder->getInt8Ty();
+        if (un->op == "not") {
+            bool isZero = false;
+            if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(subC)) isZero = ci->isZero();
+            else if (auto* cf = llvm::dyn_cast<llvm::ConstantFP>(subC)) isZero = cf->isZero();
+            else if (llvm::isa<llvm::ConstantPointerNull>(subC)) isZero = true;
+            else return nullptr;
+            if (outTy) *outTy = makeBuiltinTypeInfo("bool");
+            return llvm::ConstantInt::get(getBoolType(), isZero ? 1ULL : 0ULL, false);
+        }
+        if (un->op == "~") {
+            if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(subC)) {
+                if (outTy) *outTy = subTy;
+                return llvm::ConstantInt::get(ci->getType(), ~ci->getValue());
             }
-            if (outTypeName) {
-                *outTypeName = elemTypeName;
-            }
-            if (outPointeeTypeName) {
-                *outPointeeTypeName = inferPointeeTypeName(elemTypeName);
-            }
-            if (outIsString) {
-                *outIsString = isStringTypeName(elemTypeName);
-            }
-            return builder->CreateGEP(elemTy, targetVal, idxVal, "idx.ptr");
+            return nullptr;
         }
     }
 
-    if (auto* unNode = dynamic_cast<UnaryASTNode*>(node)) {
+    if (auto* bin = dynamic_cast<BinaryASTNode*>(expr)) {
+        TypeInfo lTy, rTy;
+        llvm::Constant* lC = evaluateConstantExpr(bin->left.get(), targetHint, &lTy, allowExplicitCast);
+        llvm::Constant* rC = evaluateConstantExpr(bin->right.get(), targetHint, &rTy, allowExplicitCast);
+        if (!lC || !rC) return nullptr;
+
+        if (auto* lInt = llvm::dyn_cast<llvm::ConstantInt>(lC)) {
+            if (auto* rInt = llvm::dyn_cast<llvm::ConstantInt>(rC)) {
+                if (lInt->getType() != rInt->getType()) {
+                    const unsigned w = std::max(lInt->getBitWidth(), rInt->getBitWidth());
+                    lInt = llvm::ConstantInt::get(context, isSignedIntType(lTy)
+                        ? lInt->getValue().sextOrTrunc(w)
+                        : lInt->getValue().zextOrTrunc(w));
+                    rInt = llvm::ConstantInt::get(context, isSignedIntType(rTy)
+                        ? rInt->getValue().sextOrTrunc(w)
+                        : rInt->getValue().zextOrTrunc(w));
+                }
+                const bool isSigned = isSignedIntType(lTy);
+                if (bin->op == "+") {
+                    if (outTy) *outTy = lTy;
+                    return llvm::ConstantInt::get(lInt->getType(), lInt->getValue() + rInt->getValue());
+                }
+                if (bin->op == "-") {
+                    if (outTy) *outTy = lTy;
+                    return llvm::ConstantInt::get(lInt->getType(), lInt->getValue() - rInt->getValue());
+                }
+                if (bin->op == "*") {
+                    if (outTy) *outTy = lTy;
+                    return llvm::ConstantInt::get(lInt->getType(), lInt->getValue() * rInt->getValue());
+                }
+                if (bin->op == "/") {
+                    if (rInt->isZero()) return nullptr;
+                    if (outTy) *outTy = lTy;
+                    return llvm::ConstantInt::get(lInt->getType(), isSigned
+                        ? lInt->getValue().sdiv(rInt->getValue())
+                        : lInt->getValue().udiv(rInt->getValue()));
+                }
+                if (bin->op == "%") {
+                    if (rInt->isZero()) return nullptr;
+                    if (outTy) *outTy = lTy;
+                    return llvm::ConstantInt::get(lInt->getType(), isSigned
+                        ? lInt->getValue().srem(rInt->getValue())
+                        : lInt->getValue().urem(rInt->getValue()));
+                }
+                if (bin->op == "&") {
+                    if (outTy) *outTy = lTy;
+                    return llvm::ConstantInt::get(lInt->getType(), lInt->getValue() & rInt->getValue());
+                }
+                if (bin->op == "|") {
+                    if (outTy) *outTy = lTy;
+                    return llvm::ConstantInt::get(lInt->getType(), lInt->getValue() | rInt->getValue());
+                }
+                if (bin->op == "^") {
+                    if (outTy) *outTy = lTy;
+                    return llvm::ConstantInt::get(lInt->getType(), lInt->getValue() ^ rInt->getValue());
+                }
+                if (bin->op == "<<") {
+                    if (outTy) *outTy = lTy;
+                    const unsigned bw = lInt->getBitWidth();
+                    const llvm::APInt maskedAmt = (bw > 0)
+                        ? rInt->getValue().zextOrTrunc(bw) & llvm::APInt(bw, bw - 1ULL)
+                        : rInt->getValue();
+                    return llvm::ConstantInt::get(lInt->getType(), lInt->getValue().shl(maskedAmt));
+                }
+                if (bin->op == ">>") {
+                    if (outTy) *outTy = lTy;
+                    const unsigned bw = lInt->getBitWidth();
+                    const llvm::APInt maskedAmt = (bw > 0)
+                        ? rInt->getValue().zextOrTrunc(bw) & llvm::APInt(bw, bw - 1ULL)
+                        : rInt->getValue();
+                    return llvm::ConstantInt::get(lInt->getType(), isSigned
+                        ? lInt->getValue().ashr(maskedAmt)
+                        : lInt->getValue().lshr(maskedAmt));
+                }
+            }
+        }
+
+        if (auto* lFP = llvm::dyn_cast<llvm::ConstantFP>(lC)) {
+            if (auto* rFP = llvm::dyn_cast<llvm::ConstantFP>(rC)) {
+                if (lFP->getType() != rFP->getType()) {
+                    if (lFP->getType()->isDoubleTy()) {
+                        rFP = llvm::cast<llvm::ConstantFP>(llvm::ConstantFP::get(getDoubleType(), rFP->getValueAPF().convertToDouble()));
+                    } else {
+                        lFP = llvm::cast<llvm::ConstantFP>(llvm::ConstantFP::get(getDoubleType(), lFP->getValueAPF().convertToDouble()));
+                        lTy = makeBuiltinTypeInfo("f64");
+                    }
+                }
+                if (outTy) *outTy = lTy;
+                if (bin->op == "+") return llvm::ConstantFP::get(lFP->getType(), lFP->getValueAPF() + rFP->getValueAPF());
+                if (bin->op == "-") return llvm::ConstantFP::get(lFP->getType(), lFP->getValueAPF() - rFP->getValueAPF());
+                if (bin->op == "*") return llvm::ConstantFP::get(lFP->getType(), lFP->getValueAPF() * rFP->getValueAPF());
+                if (bin->op == "/") return llvm::ConstantFP::get(lFP->getType(), lFP->getValueAPF() / rFP->getValueAPF());
+            }
+        }
+    }
+
+    return nullptr;
+}
+
+void CodeGen::emitGlobalInitCTORIfNeeded() {
+    if (pendingRuntimeGlobalInits.empty()) {
+        return;
+    }
+
+    llvm::FunctionType* initFnTy = llvm::FunctionType::get(getVoidType(), {}, false);
+    llvm::Function* initFn = llvm::Function::Create(
+        initFnTy,
+        llvm::GlobalValue::InternalLinkage,
+        "__stobx_global_init",
+        module.get()
+    );
+    applyFunctionSecurityAttributes(initFn, false);
+
+    llvm::BasicBlock* entry = llvm::BasicBlock::Create(context, "entry", initFn);
+    const auto savedIP = builder->saveIP();
+    llvm::Function* savedFn = currentFunction;
+    const TypeInfo savedRetTy = currentFunctionReturnType;
+    const bool savedIsVoid = currentFunctionIsVoid;
+    currentFunctionReturnType = makeBuiltinTypeInfo("void");
+    currentFunctionIsVoid = true;
+    const std::string savedPrefix = currentModulePrefix;
+
+    builder->SetInsertPoint(entry);
+    builder->SetCurrentDebugLocation(llvm::DebugLoc());
+    currentFunction = initFn;
+
+    for (const auto& item : pendingRuntimeGlobalInits) {
+        if (!item.declNode || !item.declNode->value || !item.globalVar) continue;
+        currentModulePrefix = item.modulePrefix;
+        TypeInfo valTy;
+        llvm::Value* val = generateExpression(item.declNode->value.get(), &valTy, nullptr, nullptr, &item.varType);
+        val = requireValue(val, valTy, item.declNode->span);
+        if (val) {
+            if (item.varType.isArray && item.varType.pointerDepth == 0 && val->getType()->isPointerTy()) {
+                emitArrayCopy(item.globalVar, val, item.varType, &valTy, item.declNode->span);
+            } else {
+                llvm::Value* coerced = castValueToType(val, valTy, item.varType, item.declNode->span);
+                builder->CreateStore(coerced, item.globalVar);
+            }
+        }
+    }
+
+    builder->CreateRetVoid();
+
+    currentModulePrefix = savedPrefix;
+    currentFunction = savedFn;
+    currentFunctionReturnType = savedRetTy;
+    currentFunctionIsVoid = savedIsVoid;
+    builder->restoreIP(savedIP);
+
+    llvm::StructType* ctorElemTy = llvm::StructType::get(
+        context,
+        {getInt32Type(), getPtrType(), getPtrType()}
+    );
+    llvm::Constant* ctorEntry = llvm::ConstantStruct::get(
+        ctorElemTy,
+        {
+            llvm::ConstantInt::get(getInt32Type(), 65535),
+            initFn,
+            llvm::ConstantPointerNull::get(getPtrType())
+        }
+    );
+    llvm::ArrayType* ctorArrTy = llvm::ArrayType::get(ctorElemTy, 1);
+    new llvm::GlobalVariable(
+        *module,
+        ctorArrTy,
+        false,
+        llvm::GlobalValue::AppendingLinkage,
+        llvm::ConstantArray::get(ctorArrTy, {ctorEntry}),
+        "llvm.global_ctors"
+    );
+}
+
+bool CodeGen::resolvePathValue(
+    const std::vector<std::string>& path,
+    const Span& span,
+    TypeInfo& outTy,
+    llvm::Value*& outVal,
+    bool& outIsPtr,
+    bool& outIsLVal,
+    bool& outIsMut
+) {
+    const auto candidates = getPathCandidates(path);
+    if (path.size() >= 2) {
+        std::vector<std::string> enumParts(path.begin(), path.end() - 1);
+        const std::string variantName = path.back();
+        const auto enumCands = getPathCandidates(enumParts);
+        for (const auto& ec : enumCands) {
+            std::string canonicalEnum = ec;
+            if (enumValues.count(canonicalEnum) == 0) {
+                auto aliasIt = enumValueAliases.find(ec);
+                if (aliasIt != enumValueAliases.end()) {
+                    canonicalEnum = aliasIt->second;
+                }
+            }
+            const auto eIt = enumValues.find(canonicalEnum);
+            if (eIt != enumValues.end()) {
+                const auto vIt = eIt->second.find(variantName);
+                if (vIt != eIt->second.end()) {
+                    TypeInfo et;
+                    et.kind = TypeInfo::Kind::Enum;
+                    et.name = canonicalEnum;
+                    et.bitWidth = 32;
+                    if (enumTypeIds.count(canonicalEnum)) et.id = enumTypeIds.at(canonicalEnum);
+                    else et.id = assignTypeId(et);
+                    outTy = et;
+                    outVal = llvm::ConstantInt::get(getInt32Type(), static_cast<uint64_t>(vIt->second), true);
+                    outIsPtr = false;
+                    outIsLVal = false;
+                    outIsMut = false;
+                    return true;
+                }
+            }
+        }
+    }
+
+    for (const auto& c : candidates) {
+        if (VarBinding* b = lookupVariable(c)) {
+            outTy = b->typeInfo;
+            outVal = b->pointer;
+            outIsPtr = true;
+            outIsLVal = true;
+            outIsMut = b->isMutable && !b->isConst;
+            return true;
+        }
+        const auto fIt = functionTable.find(c);
+        if (fIt != functionTable.end() && fIt->second.fn) {
+            TypeInfo ft;
+            ft.kind = TypeInfo::Kind::Function;
+            ft.name = c;
+            ft.pointerDepth = 1;
+            ft.hasFnSignature = true;
+            ft.fnIsVariadic = fIt->second.isVariadic;
+            ft.fnReturnType = std::make_shared<TypeInfo>(fIt->second.returnType);
+            ft.fnParamTypes = fIt->second.paramTypes;
+            ft.id = assignTypeId(ft);
+            outTy = ft;
+            outVal = fIt->second.fn;
+            outIsPtr = false;
+            outIsLVal = false;
+            outIsMut = false;
+            return true;
+        }
+    }
+
+    reportErrorAt("C001", "Unresolved path '" + joinPath(path, "::") + "'", span);
+    outTy = makeBuiltinTypeInfo("i64");
+    outVal = getDefaultZeroConstant(outTy);
+    outIsPtr = false;
+    outIsLVal = false;
+    outIsMut = false;
+    return false;
+}
+
+llvm::Function* CodeGen::declareFunctionPrototype(
+    const std::string& symbolName,
+    const TypeInfo& retType,
+    const std::vector<TypeInfo>& paramTypes,
+    const std::vector<std::string>& paramNames,
+    bool isVariadic,
+    bool isExtern,
+    bool isMethod,
+    const Span& declSpan
+) {
+    const Span& errSpan = declSpan.isValid() ? declSpan : currentSpan;
+    if (!isExtern && isReservedLibcSymbol(symbolName)) {
+        reportErrorAt("C013", "Refusing to redeclare reserved runtime symbol '" + symbolName + "'", errSpan);
+    }
+
+    if (isExtern) {
+        if (!retType.isPointer() && !retType.isArray &&
+            (retType.kind == TypeInfo::Kind::Struct || retType.kind == TypeInfo::Kind::Union)) {
+            reportErrorAt("C012", "Passing/returning struct or union '" + retType.name +
+                          "' by value in extern function '" + symbolName + "' is not C-ABI safe; use a pointer instead", errSpan);
+        }
+        if (retType.isArray && retType.pointerDepth == 0) {
+            reportErrorAt("C012", "Returning array by value in extern function '" + symbolName +
+                          "' is not C-ABI safe; use a pointer instead", errSpan);
+        }
+        for (const auto& pt : paramTypes) {
+            if (!pt.isPointer() && !pt.isArray &&
+                (pt.kind == TypeInfo::Kind::Struct || pt.kind == TypeInfo::Kind::Union)) {
+                reportErrorAt("C012", "Passing struct or union '" + pt.name +
+                              "' by value to extern function '" + symbolName + "' is not C-ABI safe; pass by pointer", errSpan);
+            }
+        }
+    }
+
+    llvm::Type* llvmRet = resolveLLVMType(retType);
+    if (!llvmRet) llvmRet = getVoidType();
+    if (symbolName == "main" && retType.kind == TypeInfo::Kind::Void && retType.pointerDepth == 0 && !retType.isArray) {
+        llvmRet = getInt32Type();
+    }
+
+    std::vector<llvm::Type*> llvmParams;
+    llvmParams.reserve(paramTypes.size());
+    for (const auto& pt : paramTypes) {
+        llvm::Type* lpt = resolveLLVMType(pt);
+        if (!lpt || lpt->isVoidTy()) lpt = getPtrType();
+        llvmParams.push_back(lpt);
+    }
+
+    llvm::FunctionType* fnTy = llvm::FunctionType::get(llvmRet, llvmParams, isVariadic);
+    llvm::Function* fn = module->getFunction(symbolName);
+    if (fn) {
+        if (fn->getFunctionType() != fnTy) {
+            reportErrorAt("C013", "Conflicting function prototype declaration for '" + symbolName + "'", errSpan);
+            return fn;
+        }
+    } else {
+        const llvm::GlobalValue::LinkageTypes linkage = llvm::GlobalValue::ExternalLinkage;
+        fn = llvm::Function::Create(fnTy, linkage, symbolName, module.get());
+        applyFunctionSecurityAttributes(fn, symbolName == "main");
+        for (std::size_t i = 0; i < fn->arg_size() && i < paramNames.size(); ++i) {
+            fn->getArg(static_cast<unsigned>(i))->setName(paramNames[i]);
+        }
+
+        if (isExtern) {
+            auto extKind = [&](const TypeInfo& t) -> llvm::Attribute::AttrKind {
+                return t.isSignedIntType() ? llvm::Attribute::SExt : llvm::Attribute::ZExt;
+            };
+            auto isSmallInt = [&](const TypeInfo& t) -> bool {
+                return !t.isPointer() && !t.isArray && t.isIntegerLike() && t.bitWidth > 0 && t.bitWidth < 32;
+            };
+            for (std::size_t i = 0; i < paramTypes.size() && i < fn->arg_size(); ++i) {
+                if (isSmallInt(paramTypes[i])) {
+                    fn->addParamAttr(static_cast<unsigned>(i), extKind(paramTypes[i]));
+                }
+            }
+            if (isSmallInt(retType)) {
+                fn->addRetAttr(extKind(retType));
+            }
+        }
+    }
+
+    FunctionMeta meta;
+    meta.fn = fn;
+    meta.returnType = retType;
+    meta.paramTypes = paramTypes;
+    meta.isVoid = (retType.kind == TypeInfo::Kind::Void && retType.pointerDepth == 0 && !retType.isArray);
+    meta.isExtern = isExtern;
+    meta.isVariadic = isVariadic;
+    meta.isMethod = isMethod;
+    meta.declLine = errSpan.isValid() ? errSpan.start.line : 1u;
+    meta.declColumn = errSpan.isValid() ? errSpan.start.column : 1u;
+    functionTable[symbolName] = meta;
+    return fn;
+}
+
+std::string CodeGen::instantiateGenericFunction(
+    FunctionASTNode* fnNode,
+    const std::string& baseSym,
+    const std::vector<TypeInfo>& typeArgs,
+    const Span& callSpan
+) {
+    if (!fnNode) return baseSym;
+    std::string instSym = baseSym + "__G";
+    for (const auto& t : typeArgs) {
+        instSym += "_" + fullTypeCacheKey(t);
+    }
+    if (functionTable.count(instSym) != 0) {
+        return instSym;
+    }
+
+    auto savedBindings = activeGenericBindings;
+    activeGenericBindings.clear();
+    for (std::size_t i = 0; i < fnNode->genericParams.size() && i < typeArgs.size(); ++i) {
+        activeGenericBindings[fnNode->genericParams[i]] = typeArgs[i];
+    }
+
+    const auto savedLocals = localStackAllocas;
+    const auto savedPtrHolders = localPointerHolders;
+    const auto savedTempStrings = tempAllocatedStrings;
+    const TypeInfo* savedExpected = activeExpectedType;
+    activeExpectedType = nullptr;
+
+    TypeInfo retTy = resolveTypeSpec(fnNode->returnTypeSpec, fnNode->returnType, fnNode->span);
+    std::vector<TypeInfo> pTypes;
+    std::vector<std::string> pNames;
+    for (const auto& p : fnNode->parameters) {
+        if (!p) continue;
+        TypeInfo pt = resolveTypeSpec(p->typeSpec, p->type, p->span);
+        if (!pt.isPointer()) pt.isMutable = p->isMutable || p->typeSpec.isMutable;
+        pTypes.push_back(pt);
+        pNames.push_back(p->name);
+    }
+
+    declareFunctionPrototype(instSym, retTy, pTypes, pNames, false, false, false, fnNode->span);
+    emitFunctionBody(*fnNode, instSym, retTy, pTypes, false, nullptr);
+
+    activeExpectedType = savedExpected;
+    localStackAllocas = savedLocals;
+    localPointerHolders = savedPtrHolders;
+    tempAllocatedStrings = savedTempStrings;
+    activeGenericBindings = std::move(savedBindings);
+
+    return instSym;
+}
+
+void CodeGen::emitFunctionBody(
+    FunctionASTNode& node,
+    const std::string& symbolName,
+    const TypeInfo& retType,
+    const std::vector<TypeInfo>& paramTypes,
+    bool isMethod,
+    const TypeInfo* selfType
+) {
+    if (node.isExtern) return;
+    evalAddressCache.clear();
+    clearDecayedArrayState();
+    localStackAllocas.clear();
+    localPointerHolders.clear();
+    tempAllocatedStrings.clear();
+
+    llvm::Function* fn = module->getFunction(symbolName);
+    if (!fn) {
+        std::vector<std::string> pNames;
+        if (isMethod) pNames.push_back("self");
+        for (const auto& p : node.parameters) {
+            if (!p) continue;
+            if (isMethod && p->name == "self") continue;
+            pNames.push_back(p->name);
+        }
+        fn = declareFunctionPrototype(symbolName, retType, paramTypes, pNames, false, false, isMethod, node.span);
+    }
+
+    if (!fn->empty()) {
+        reportErrorAt("C013", "Function '" + symbolName + "' is already defined", node.span);
+        return;
+    }
+
+    applyFunctionSecurityAttributes(fn, symbolName == "main");
+
+    llvm::Function* prevFn = currentFunction;
+    const TypeInfo prevRetTy = currentFunctionReturnType;
+    const bool prevIsVoid = currentFunctionIsVoid;
+    const auto prevInsert = builder->saveIP();
+
+    auto savedScopes = std::move(scopes);
+    scopes.clear();
+    if (!savedScopes.empty()) {
+        scopes.push_back(savedScopes.front());
+    } else {
+        scopes.emplace_back();
+    }
+
+    auto savedLoopStack = std::move(loopStack);
+    loopStack.clear();
+    llvm::BasicBlock* savedMatchDone = currentMatchDoneBB;
+    currentMatchDoneBB = nullptr;
+
+    currentFunction = fn;
+    currentFunctionReturnType = retType;
+    currentFunctionIsVoid = (retType.kind == TypeInfo::Kind::Void && retType.pointerDepth == 0 && !retType.isArray);
+
+    if (debugInfoEnabled && diBuilder) {
+        const uint32_t line = (node.span.isValid() && node.span.start.line > 0u) ? node.span.start.line : 1u;
+        llvm::DIType* retDI = getDebugType(retType);
+        std::vector<llvm::Metadata*> paramDIs;
+        paramDIs.push_back(retDI ? static_cast<llvm::Metadata*>(retDI) : static_cast<llvm::Metadata*>(nullptr));
+        for (const auto& pt : paramTypes) {
+            llvm::DIType* pd = getDebugType(pt);
+            paramDIs.push_back(pd ? static_cast<llvm::Metadata*>(pd) : static_cast<llvm::Metadata*>(nullptr));
+        }
+        llvm::DISubroutineType* fnSubTy = diBuilder->createSubroutineType(diBuilder->getOrCreateTypeArray(paramDIs));
+        llvm::DISubprogram* sp = diBuilder->createFunction(
+            diMainFile, symbolName, symbolName, diMainFile, line, fnSubTy, line,
+            llvm::DINode::FlagZero, llvm::DISubprogram::SPFlagDefinition
+        );
+        fn->setSubprogram(sp);
+        diScopeStack.push_back(sp);
+    }
+
+    llvm::BasicBlock* entryBB = llvm::BasicBlock::Create(context, "entry", fn);
+    builder->SetInsertPoint(entryBB);
+    setDebugLocation(node.span);
+
+    pushScope();
+    unsigned argIdx = 0;
+
+    if (isMethod && selfType && argIdx < fn->arg_size()) {
+        llvm::Argument* arg = fn->getArg(argIdx++);
+        arg->setName("self");
+        llvm::Value* allocaPtr = createEntryAlloca(fn, resolveLLVMType(*selfType), "self.addr");
+        builder->CreateStore(arg, allocaPtr);
+
+        VarBinding vb;
+        vb.pointer = allocaPtr;
+        vb.llvmType = resolveLLVMType(*selfType);
+        vb.typeInfo = *selfType;
+        vb.isMutable = selfType->isMutable;
+        vb.isConst = !selfType->isMutable;
+        vb.isStackLocal = true;
+        vb.declLine = node.span.isValid() ? node.span.start.line : 1u;
+        vb.declColumn = node.span.isValid() ? node.span.start.column : 1u;
+        vb.declLength = 4u;
+        declareVariable("self", vb);
+        emitVariableDebugInfo(scopes.back()["self"], "self", vb.declLine, vb.declColumn, true, argIdx);
+    }
+
+    std::size_t typeIdx = isMethod ? 1u : 0u;
+    for (std::size_t i = 0; i < node.parameters.size() && argIdx < fn->arg_size(); ++i) {
+        const auto& param = node.parameters[i];
+        if (!param) continue;
+        if (isMethod && param->name == "self") continue;
+        llvm::Argument* arg = fn->getArg(argIdx++);
+        arg->setName(param->name);
+        TypeInfo pTy = (typeIdx < paramTypes.size())
+            ? paramTypes[typeIdx]
+            : resolveTypeSpec(param->typeSpec, param->type, param->span);
+        ++typeIdx;
+        if (!pTy.isPointer()) {
+            pTy.isMutable = param->isMutable || param->typeSpec.isMutable;
+        }
+        if (pTy.isArray && pTy.pointerDepth == 0) {
+            validateArrayAllocationSize(pTy, true, param->span);
+        }
+        llvm::Type* llvmParamTy = resolveLLVMType(pTy);
+        if (!llvmParamTy || llvmParamTy->isVoidTy()) llvmParamTy = getPtrType();
+        llvm::Value* allocaPtr = createEntryAlloca(fn, llvmParamTy, param->name + ".addr");
+        builder->CreateStore(castValueToType(arg, pTy, pTy, param->span), allocaPtr);
+
+        VarBinding vb;
+        vb.pointer = allocaPtr;
+        vb.llvmType = llvmParamTy;
+        vb.typeInfo = pTy;
+        vb.isMutable = param->isMutable || param->typeSpec.isMutable;
+        vb.isConst = !vb.isMutable;
+        vb.isString = pTy.isStringType();
+        vb.isStackLocal = true;
+        vb.declLine = param->span.isValid() ? param->span.start.line : 1u;
+        vb.declColumn = param->span.isValid() ? param->span.start.column : 1u;
+        vb.declLength = param->name.empty() ? 1u : static_cast<uint32_t>(CodeGenDiag::utf8CodepointCount(param->name));
+        declareVariable(param->name, vb);
+        emitVariableDebugInfo(scopes.back()[param->name], param->name, vb.declLine, vb.declColumn, true, argIdx);
+    }
+
+    for (const auto& stmt : node.statements) {
+        if (!stmt) continue;
+        if (builder->GetInsertBlock() && blockHasTerminator(builder->GetInsertBlock())) {
+            break;
+        }
+        generateStatement(stmt.get());
+    }
+
+    if (builder->GetInsertBlock() && !blockHasTerminator(builder->GetInsertBlock())) {
+        setDebugLocation(node.span);
+        if (!isBlockReachable(builder->GetInsertBlock())) {
+            builder->CreateUnreachable();
+        } else if (symbolName == "main") {
+            llvm::Type* mainRetTy = fn->getReturnType();
+            if (mainRetTy && mainRetTy->isIntegerTy()) {
+                builder->CreateRet(llvm::ConstantInt::get(mainRetTy, 0, true));
+            } else {
+                builder->CreateRet(llvm::ConstantInt::get(getInt32Type(), 0, true));
+            }
+        } else if (currentFunctionIsVoid) {
+            builder->CreateRetVoid();
+        } else {
+            reportErrorAt("C005", "Non-void function '" + symbolName + "' reaches end without returning a value", node.span);
+            builder->CreateRet(getDefaultZeroConstant(retType));
+        }
+    }
+
+    popScope();
+
+    if (debugInfoEnabled && !diScopeStack.empty() && llvm::isa<llvm::DISubprogram>(diScopeStack.back())) {
+        diScopeStack.pop_back();
+    }
+
+    if (!scopes.empty() && !savedScopes.empty()) {
+        savedScopes.front() = std::move(scopes.front());
+    }
+    scopes = std::move(savedScopes);
+
+    currentFunction = prevFn;
+    currentFunctionReturnType = prevRetTy;
+    currentFunctionIsVoid = prevIsVoid;
+    loopStack = std::move(savedLoopStack);
+    currentMatchDoneBB = savedMatchDone;
+    evalAddressCache.clear();
+    clearDecayedArrayState();
+    builder->restoreIP(prevInsert);
+}
+
+bool CodeGen::blockHasTerminator(llvm::BasicBlock* bb) const noexcept {
+    return bb && bb->getTerminator() != nullptr;
+}
+
+void CodeGen::emitBranchIfNotTerminated(llvm::BasicBlock* target) {
+    if (!target) return;
+    llvm::BasicBlock* cur = builder->GetInsertBlock();
+    if (cur && !blockHasTerminator(cur)) {
+        builder->CreateBr(target);
+    }
+}
+
+llvm::Value* CodeGen::getObjectAddress(ASTNode* obj, TypeInfo& ty, bool& mut) {
+    if (!obj) return nullptr;
+    auto cached = evalAddressCache.find(obj);
+    if (cached != evalAddressCache.end() && cached->second.addr) {
+        ty = cached->second.typeInfo;
+        mut = cached->second.isMutable;
+        return cached->second.addr;
+    }
+
+    if (auto* v = dynamic_cast<VariableASTNode*>(obj)) {
+        if (VarBinding* b = lookupVariable(v->name)) {
+            ty = b->typeInfo;
+            mut = b->isMutable && !b->isConst;
+            return b->pointer;
+        }
+        return nullptr;
+    }
+    if (auto* sc = dynamic_cast<ScopeResolutionASTNode*>(obj)) {
+        TypeInfo pTy;
+        llvm::Value* pVal = nullptr;
+        bool isPtr = false;
+        bool isLVal = false;
+        bool isMut = false;
+        if (resolvePathValue(sc->path, sc->span, pTy, pVal, isPtr, isLVal, isMut) && isLVal && pVal) {
+            ty = pTy;
+            mut = isMut;
+            return pVal;
+        }
+        return nullptr;
+    }
+    if (dynamic_cast<FieldAccessASTNode*>(obj) ||
+        dynamic_cast<IndexASTNode*>(obj) ||
+        (dynamic_cast<UnaryASTNode*>(obj) && static_cast<UnaryASTNode*>(obj)->op == "*")) {
+        TypeInfo pty;
+        llvm::Value* p = generateAddressOfExpression(obj, &pty, &mut);
+        ty = pty.derefOnce();
+        if (p && !speculativeMode) {
+            evalAddressCache[obj] = CachedAddressEntry{p, ty, mut};
+        }
+        return p;
+    }
+    return nullptr;
+}
+
+llvm::Value* CodeGen::generateAddressOfExpression(ASTNode* expr, TypeInfo* outType, bool* outMutable) {
+    if (!expr || !requireInsertBlock(expr->span, "generateAddressOfExpression")) {
+        if (outType) *outType = makeBuiltinTypeInfo("void").pointerTo(false);
+        if (outMutable) *outMutable = false;
+        return getDefaultZeroConstant(makeBuiltinTypeInfo("void").pointerTo(false));
+    }
+
+    if (auto* varNode = dynamic_cast<VariableASTNode*>(expr)) {
+        VarBinding* b = lookupVariable(varNode->name);
+        if (!b || !b->pointer) {
+            reportErrorAt("C001", "Undefined variable '" + varNode->name + "' in address-of", varNode->span);
+            return getDefaultZeroConstant(makeBuiltinTypeInfo("i64").pointerTo(false));
+        }
+        const bool objMut = b->isMutable && !b->isConst;
+        if (outType) *outType = b->typeInfo.pointerTo(objMut);
+        if (outMutable) *outMutable = objMut;
+        return b->pointer;
+    }
+
+    if (auto* scNode = dynamic_cast<ScopeResolutionASTNode*>(expr)) {
+        TypeInfo pTy;
+        llvm::Value* pVal = nullptr;
+        bool isPtr = false;
+        bool isLVal = false;
+        bool isMut = false;
+        if (!resolvePathValue(scNode->path, scNode->span, pTy, pVal, isPtr, isLVal, isMut) || !isLVal || !pVal) {
+            reportErrorAt("C010", "Cannot take address of non-lvalue path", scNode->span);
+            return getDefaultZeroConstant(pTy.pointerTo(false));
+        }
+        if (outType) *outType = pTy.pointerTo(isMut);
+        if (outMutable) *outMutable = isMut;
+        return pVal;
+    }
+
+    if (auto* unNode = dynamic_cast<UnaryASTNode*>(expr)) {
         if (unNode->op == "*") {
-            std::string ptrTypeName;
-            bool ptrIsString = false;
-            llvm::Value* ptrVal = generateExpression(
-                unNode->operand.get(),
-                &ptrTypeName,
-                &ptrIsString
-            );
-            if (!ptrVal || !ptrVal->getType()->isPointerTy()) {
-                throw std::runtime_error("Cannot dereference non-pointer expression");
+            TypeInfo subTy;
+            bool subMut = false;
+            llvm::Value* ptrVal = generateExpression(unNode->operand.get(), &subTy, nullptr, &subMut);
+            ptrVal = requireValue(ptrVal, subTy, unNode->span);
+            if (subTy.isStringType()) {
+                reportErrorAt("C002", "Cannot dereference string as a mutable memory target", unNode->span);
+                if (outType) *outType = makeBuiltinTypeInfo("char").pointerTo(false);
+                if (outMutable) *outMutable = false;
+                return getDefaultZeroConstant(makeBuiltinTypeInfo("char").pointerTo(false));
             }
-
-            std::string pointeeName = inferPointeeTypeName(ptrTypeName);
-            if (pointeeName.empty() && ptrIsString) {
-                pointeeName = "char";
+            if (ptrVal && ptrVal->getType()->isPointerTy()) {
+                emitNullCheck(ptrVal, unNode->span);
             }
-
-            if (outTypeName) {
-                *outTypeName = pointeeName;
-            }
-            if (outPointeeTypeName) {
-                *outPointeeTypeName = inferPointeeTypeName(pointeeName);
-            }
-            if (outIsString) {
-                *outIsString = isStringTypeName(pointeeName);
-            }
-
-            return ptrVal;
+            const bool writable = subTy.isMutable;
+            if (outType) *outType = subTy;
+            if (outMutable) *outMutable = writable;
+            return ptrVal ? ptrVal : getDefaultZeroConstant(subTy);
         }
     }
 
-    throw std::runtime_error("Expression does not have an assignable memory address");
+    if (auto* fldNode = dynamic_cast<FieldAccessASTNode*>(expr)) {
+        TypeInfo baseTy;
+        bool baseMut = false;
+        llvm::Value* baseAddr = getObjectAddress(fldNode->object.get(), baseTy, baseMut);
+
+        TypeInfo structTy = baseTy;
+        llvm::Value* structPtr = nullptr;
+
+        if (!baseAddr) {
+            TypeInfo objTy;
+            bool objMut = false;
+            llvm::Value* objVal = generateExpression(fldNode->object.get(), &objTy, nullptr, &objMut);
+            objVal = requireValue(objVal, objTy, fldNode->span);
+            if (objTy.isPointer()) {
+                structTy = objTy.derefOnce();
+                objMut = objTy.isMutable;
+                structPtr = objVal;
+                if (structPtr && structPtr->getType()->isPointerTy()) {
+                    emitNullCheck(structPtr, fldNode->span);
+                }
+            } else {
+                structTy = objTy;
+                llvm::Type* sty = resolveLLVMType(objTy);
+                llvm::Value* tmp = createEntryAlloca(currentFunction, sty, "fld.addr.tmp");
+                if (objVal) builder->CreateStore(objVal, tmp);
+                structPtr = tmp;
+            }
+            baseMut = objMut;
+        } else if (baseTy.isPointer()) {
+            structTy = baseTy.derefOnce();
+            baseMut = baseTy.isMutable;
+            structPtr = builder->CreateLoad(getPtrType(), baseAddr, "ptr.obj.load");
+            emitNullCheck(structPtr, fldNode->span);
+        } else {
+            structPtr = baseAddr;
+        }
+
+        if (structTy.isPointer() || structTy.isArray) {
+            reportErrorAt("C007", "Field access on non-struct type '" + structTy.toString() + "'", fldNode->span);
+            return getDefaultZeroConstant(makeBuiltinTypeInfo("i64").pointerTo(false));
+        }
+
+        StructLayoutInfo* sl = findStructLayout(structTy.name);
+        if (!sl || !sl->bodyFinalized || !sl->llvmStructType) {
+            reportErrorAt("C007", "Unknown struct/union layout for '" + structTy.name + "'", fldNode->span);
+            return getDefaultZeroConstant(makeBuiltinTypeInfo("i64").pointerTo(false));
+        }
+        const auto fIt = sl->fieldIndexMap.find(fldNode->field);
+        if (fIt == sl->fieldIndexMap.end()) {
+            reportErrorAt("C007", "Unknown field '" + fldNode->field + "' in '" + sl->name + "'", fldNode->span);
+            return getDefaultZeroConstant(makeBuiltinTypeInfo("i64").pointerTo(false));
+        }
+        const unsigned fIdx = fIt->second;
+        const TypeInfo fTy = sl->fieldTypes[fIdx];
+        llvm::Value* fieldPtr = sl->isUnion
+            ? builder->CreateBitCast(structPtr, getPtrType(), "union.field.ptr")
+            : builder->CreateStructGEP(sl->llvmStructType, structPtr, fIdx, "field.ptr");
+
+        const bool writable = isStructFieldWritable(baseMut, fTy.isMutable);
+        if (outType) *outType = fTy.pointerTo(writable);
+        if (outMutable) *outMutable = writable;
+        return fieldPtr;
+    }
+
+    if (auto* idxNode = dynamic_cast<IndexASTNode*>(expr)) {
+        TypeInfo baseTy;
+        bool baseLVal = false;
+        bool baseMut = false;
+        llvm::Value* baseVal = generateExpression(idxNode->target.get(), &baseTy, &baseLVal, &baseMut);
+        baseVal = requireValue(baseVal, baseTy, idxNode->target ? idxNode->target->span : idxNode->span);
+
+        TypeInfo idxTy;
+        llvm::Value* idxVal = generateExpression(idxNode->index.get(), &idxTy);
+        idxVal = requireValue(idxVal, idxTy, idxNode->index ? idxNode->index->span : idxNode->span);
+        idxVal = castValueToType(idxVal, idxTy, makeBuiltinTypeInfo("isize"), idxNode->span, true);
+
+        const TypeInfo realTy = realArrayType(baseVal, baseTy);
+        if (baseTy.isArray && baseTy.pointerDepth == 0) {
+            if (!baseTy.hasArraySize) {
+                reportErrorAt("C011", "Cannot index unsized array", idxNode->span);
+            } else {
+                emitBoundsCheck(idxVal, baseTy.arraySize, idxNode->span);
+            }
+            llvm::Value* arrPtr = baseVal;
+            if (!baseLVal) {
+                llvm::Value* tmp = createEntryAlloca(currentFunction, resolveLLVMType(baseTy), "arr.addr.tmp");
+                if (baseVal) builder->CreateStore(baseVal, tmp);
+                arrPtr = tmp;
+            }
+            llvm::Value* elemPtr = builder->CreateGEP(resolveLLVMType(baseTy), arrPtr, {llvm::ConstantInt::get(getIntPtrType(), 0), idxVal}, "arr.elem.ptr");
+            TypeInfo elemTy = baseTy.elementType ? *baseTy.elementType : makeBuiltinTypeInfo("i64");
+            if (outType) *outType = elemTy.pointerTo(baseMut);
+            if (outMutable) *outMutable = baseMut;
+            return elemPtr;
+        }
+        if (realTy.isArray && realTy.pointerDepth == 0 && baseTy.isPointer()) {
+            if (!realTy.hasArraySize) {
+                reportErrorAt("C011", "Cannot index unsized array", idxNode->span);
+            } else {
+                emitBoundsCheck(idxVal, realTy.arraySize, idxNode->span);
+            }
+            TypeInfo elemTy = realTy.elementType ? *realTy.elementType : baseTy.derefOnce();
+            llvm::Type* llvmElemTy = resolveLLVMType(elemTy);
+            if (!llvmElemTy || llvmElemTy->isVoidTy()) llvmElemTy = getInt8Type();
+            llvm::Value* elemPtr = builder->CreateGEP(llvmElemTy, baseVal, {idxVal}, "arr.elem.ptr");
+            const bool writable = realTy.isMutable;
+            if (outType) *outType = elemTy.pointerTo(writable);
+            if (outMutable) *outMutable = writable;
+            return elemPtr;
+        }
+        if (baseTy.isPointer()) {
+            emitNullCheck(baseVal, idxNode->span);
+            TypeInfo elemTy = baseTy.derefOnce();
+            llvm::Type* llvmElemTy = resolveLLVMType(elemTy);
+            if (!llvmElemTy || llvmElemTy->isVoidTy()) llvmElemTy = getInt8Type();
+            llvm::Value* elemPtr = builder->CreateGEP(llvmElemTy, baseVal, {idxVal}, "ptr.elem.ptr");
+            const bool writable = baseTy.isMutable;
+            if (outType) *outType = elemTy.pointerTo(writable);
+            if (outMutable) *outMutable = writable;
+            return elemPtr;
+        }
+    }
+
+    reportErrorAt("C010", "Expression does not have an addressable lvalue", expr->span);
+    return getDefaultZeroConstant(makeBuiltinTypeInfo("i64").pointerTo(false));
+}
+
+CodeGen::TypeInfo CodeGen::typeOfExprNoEmit(ASTNode* expr) {
+    TypeInfo result = makeBuiltinTypeInfo("i64");
+    if (!expr) return result;
+    const auto savedIP = builder->saveIP();
+    llvm::Function* savedFn = currentFunction;
+    const bool savedDecayed = lastValueIsDecayedArray;
+    const TypeInfo savedDecayTy = lastDecayType;
+    auto savedAddrCache = evalAddressCache;
+    auto savedDecayMap = decayedArrayMap;
+    auto savedActiveDecayKeys = activeDecayedArrayKeys;
+    auto savedScopeDecayKeys = scopeDecayedArrayKeys;
+    auto savedLocalAllocas = std::move(localStackAllocas);
+    localStackAllocas.clear();
+    auto savedLocalPtrHolders = std::move(localPointerHolders);
+    localPointerHolders.clear();
+    auto savedTempStrings = std::move(tempAllocatedStrings);
+    tempAllocatedStrings.clear();
+    const uint64_t savedDecayGen = decayedArrayGeneration;
+    SpeculativeGuard specGuard(speculativeMode, true);
+
+    llvm::Function* tmp = llvm::Function::Create(
+        llvm::FunctionType::get(getVoidType(), {}, false),
+        llvm::GlobalValue::InternalLinkage, "__stobx_typeof_tmp", module.get());
+    builder->SetInsertPoint(llvm::BasicBlock::Create(context, "entry", tmp));
+    currentFunction = tmp;
+    lastValueIsDecayedArray = false;
+    TypeInfo ty;
+    llvm::Value* v = generateExpression(expr, &ty);
+    if (v && lastValueIsDecayedArray) ty = cloneNestedArrayType(lastDecayType);
+    result = ty;
+    lastValueIsDecayedArray = savedDecayed;
+    lastDecayType = savedDecayTy;
+    evalAddressCache = std::move(savedAddrCache);
+    decayedArrayMap = std::move(savedDecayMap);
+    activeDecayedArrayKeys = std::move(savedActiveDecayKeys);
+    scopeDecayedArrayKeys = std::move(savedScopeDecayKeys);
+    localStackAllocas = std::move(savedLocalAllocas);
+    localPointerHolders = std::move(savedLocalPtrHolders);
+    tempAllocatedStrings = std::move(savedTempStrings);
+    decayedArrayGeneration = savedDecayGen;
+    currentFunction = savedFn;
+    builder->restoreIP(savedIP);
+    tmp->eraseFromParent();
+    return result;
 }
 
 llvm::Value* CodeGen::generateExpression(
-    ASTNode* node,
-    std::string* outTypeName,
-    bool* outIsString
+    ASTNode* expr,
+    TypeInfo* outType,
+    bool* outIsLValue,
+    bool* outIsMutable,
+    const TypeInfo* expectedType
 ) {
-    if (!node) {
-        throw std::runtime_error("Invalid expression");
+    if (!expr) {
+        if (outType) *outType = makeBuiltinTypeInfo("void");
+        if (outIsLValue) *outIsLValue = false;
+        if (outIsMutable) *outIsMutable = false;
+        return nullptr;
     }
-    lastValue = nullptr;
-    lastTypeName.clear();
-    lastIsString = false;
+    if (recursionDepth >= kMaxRecursionDepth) {
+        reportErrorAt("C000", "Maximum expression depth exceeded in codegen", expr->span);
+        TypeInfo errTy = makeBuiltinTypeInfo("i64");
+        if (outType) *outType = errTy;
+        if (outIsLValue) *outIsLValue = false;
+        if (outIsMutable) *outIsMutable = false;
+        return getDefaultZeroConstant(errTy);
+    }
 
-    node->accept(*this);
-    if (!lastValue) {
-        throw std::runtime_error("Expression did not produce a value");
+    const Span prevSpan = currentSpan;
+    const TypeInfo* prevExpected = activeExpectedType;
+    if (expr->span.isValid()) {
+        currentSpan = expr->span;
+        setDebugLocation(expr->span);
     }
-    if (lastTypeName.empty()) {
-        lastTypeName = inferExpressionTypeName(node, lastValue);
-    }
-    if (outTypeName) {
-        *outTypeName = lastTypeName;
-    }
-    if (outIsString) {
-        *outIsString = lastIsString || isStringTypeName(lastTypeName);
-    }
+    activeExpectedType = expectedType;
+
+    ++recursionDepth;
+    lastValue = nullptr;
+    lastTypeInfo = makeBuiltinTypeInfo("void");
+    lastValueIsPointer = false;
+    lastValueIsLValue = false;
+    lastValueIsMutable = false;
+    lastValueIsDecayedArray = false;
+
+    expr->accept(*this);
+
+    --recursionDepth;
+    activeExpectedType = prevExpected;
+    currentSpan = prevSpan;
+
+    if (outType) *outType = lastTypeInfo;
+    if (outIsLValue) *outIsLValue = lastValueIsLValue;
+    if (outIsMutable) *outIsMutable = lastValueIsMutable;
     return lastValue;
 }
 
-void CodeGen::generateStatement(ASTNode* node) {
-    if (!node) {
+void CodeGen::generateStatement(ASTNode* stmt) {
+    if (!stmt) return;
+    if (recursionDepth >= kMaxRecursionDepth) {
+        reportErrorAt("C000", "Maximum statement depth exceeded in codegen", stmt->span);
         return;
     }
-    llvm::BasicBlock* currentBlock = builder->GetInsertBlock();
-    if (!currentBlock || currentBlock->getTerminator()) {
-        return;
+    const Span prevSpan = currentSpan;
+    if (stmt->span.isValid()) {
+        currentSpan = stmt->span;
+        setDebugLocation(stmt->span);
     }
-    lastValue = nullptr;
-    lastTypeName.clear();
-    lastIsString = false;
-    node->accept(*this);
+    ++recursionDepth;
+    stmt->accept(*this);
+    --recursionDepth;
+    currentSpan = prevSpan;
 }
-void CodeGen::visit(NumberASTNode& node) {
-    const char* str = node.value.c_str();
-    char* endPtr = nullptr;
-    errno = 0;
 
-    if (node.literalKind == TokenType::FLOAT_LITERAL ||
-        node.value.find('.') != std::string::npos) {
-        const double val = std::strtod(str, &endPtr);
-        if (errno == ERANGE || endPtr == str || *endPtr != '\0') {
-            recordDiag(CodeGenDiag::makeInvalidLiteral(
-                diagFilePath_,
-                "floating-point",
-                node.value,
-                nodeLine(&node),
-                nodeCol(&node),
-                diagSourceText_
-            ));
-            throw std::runtime_error("Invalid floating-point literal: " + node.value);
+void CodeGen::collectAllCandidateNames(std::vector<std::string>& out) const {
+    out.clear();
+    for (const auto& sc : scopes) {
+        for (const auto& kv : sc) {
+            out.push_back(stripMangledPrefixForDisplay(kv.first));
         }
-        lastValue = llvm::ConstantFP::get(builder->getDoubleTy(), val);
-        lastTypeName = "f64";
-        lastIsString = false;
+    }
+    for (const auto& kv : functionTable) {
+        out.push_back(stripMangledPrefixForDisplay(kv.first));
+    }
+}
+
+void CodeGen::visit(NumberASTNode& node) {
+    if (!requireInsertBlock(node.span, "visit(NumberASTNode)")) {
+        lastTypeInfo = makeBuiltinTypeInfo("i64");
+        lastValue = getDefaultZeroConstant(lastTypeInfo);
+        return;
+    }
+    const bool isFloat = node.literalKind == TokenType::FLOAT_LITERAL ||
+                         node.value.find('.') != std::string::npos ||
+                         (activeExpectedType && activeExpectedType->isFloatType());
+    if (isFloat) {
+        double dv = 0.0;
+        if (!parseFloatLiteral(node.value, dv)) {
+            reportErrorAt("C005", "Invalid float literal '" + node.value + "'", node.span);
+            lastTypeInfo = makeBuiltinTypeInfo("f64");
+            lastValue = getDefaultZeroConstant(lastTypeInfo);
+            return;
+        }
+        const bool useF32 = (activeExpectedType && activeExpectedType->isFloatType() && activeExpectedType->bitWidth == 32);
+        lastTypeInfo = makeBuiltinTypeInfo(useF32 ? "f32" : "f64");
+        lastValue = llvm::ConstantFP::get(resolveLLVMType(lastTypeInfo), dv);
+        lastValueIsPointer = false;
+        lastValueIsLValue = false;
+        lastValueIsMutable = false;
         return;
     }
 
-    int base = 10;
-    std::string_view sv(node.value);
-    if (node.literalKind == TokenType::HEX_LITERAL ||
-        (sv.size() > 2 && sv[0] == '0' && (sv[1] == 'x' || sv[1] == 'X'))) {
-        base = 16;
-        if (sv.size() > 2 && sv[0] == '0' && (sv[1] == 'x' || sv[1] == 'X')) {
-            sv.remove_prefix(2);
-        }
-    } else if (node.literalKind == TokenType::BINARY_LITERAL ||
-               (sv.size() > 2 && sv[0] == '0' && (sv[1] == 'b' || sv[1] == 'B'))) {
-        base = 2;
-        if (sv.size() > 2 && sv[0] == '0' && (sv[1] == 'b' || sv[1] == 'B')) {
-            sv.remove_prefix(2);
-        }
+    uint64_t mag = 0;
+    bool neg = false;
+    if (!parseIntLiteral(node.value, mag, neg)) {
+        reportErrorAt("C005", "Invalid integer literal '" + node.value + "'", node.span);
+        lastTypeInfo = makeBuiltinTypeInfo("i64");
+        lastValue = getDefaultZeroConstant(lastTypeInfo);
+        return;
     }
 
-    const std::string cleanStr(sv);
-    const unsigned long long val = std::strtoull(cleanStr.c_str(), &endPtr, base);
-    if (errno == ERANGE || endPtr == cleanStr.c_str() || *endPtr != '\0') {
-        recordDiag(CodeGenDiag::makeInvalidLiteral(
-            diagFilePath_,
-            "integer",
-            node.value,
-            nodeLine(&node),
-            nodeCol(&node),
-            diagSourceText_
-        ));
-        throw std::runtime_error("Invalid integer literal: " + node.value);
-    }
-    lastValue = builder->getInt64(static_cast<uint64_t>(val));
-    lastTypeName = "i64";
-    lastIsString = false;
+    emitSignedIntegerLiteral(mag, neg, node.span);
 }
 
 void CodeGen::visit(StringASTNode& node) {
-    std::string_view raw(node.value);
-    if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') {
-        raw.remove_prefix(1);
-        raw.remove_suffix(1);
-    }
-    lastValue = builder->CreateGlobalStringPtr(std::string(raw));
-    lastTypeName = "string";
-    lastIsString = true;
+    if (!requireInsertBlock(node.span, "visit(StringASTNode)")) return;
+    const std::string unq = decodeStringEscapesCharByChar(stripQuotes(node.value));
+    llvm::GlobalVariable* gv = getOrCreateStringLiteral(unq);
+    lastTypeInfo = makeBuiltinTypeInfo("string");
+    lastValue = builder->CreateConstGEP2_64(gv->getValueType(), gv, 0, 0, "str.lit");
+    lastValueIsPointer = true;
+    lastValueIsLValue = false;
+    lastValueIsMutable = false;
 }
 
 void CodeGen::visit(CharLiteralASTNode& node) {
-    std::string_view raw(node.value);
-    if (raw.size() >= 2 && raw.front() == '\'' && raw.back() == '\'') {
-        raw.remove_prefix(1);
-        raw.remove_suffix(1);
-    }
-    unsigned char ch = 0;
-    if (!raw.empty()) {
-        if (raw[0] == '\\' && raw.size() >= 2) {
-            switch (raw[1]) {
-                case 'n': ch = '\n'; break;
-                case 'r': ch = '\r'; break;
-                case 't': ch = '\t'; break;
-                case '0': ch = '\0'; break;
-                case '\\': ch = '\\'; break;
-                case '\'': ch = '\''; break;
-                case '"': ch = '"'; break;
-                default: ch = static_cast<unsigned char>(raw[1]); break;
-            }
-        } else {
-            ch = static_cast<unsigned char>(raw[0]);
-        }
-    }
-    lastValue = builder->getInt8(ch);
-    lastTypeName = "char";
-    lastIsString = false;
+    if (!requireInsertBlock(node.span, "visit(CharLiteralASTNode)")) return;
+    const std::string body = (node.value.size() >= 2 && node.value.front() == '\'' && node.value.back() == '\'')
+        ? node.value.substr(1, node.value.size() - 2)
+        : node.value;
+    const unsigned char c = decodeCharEscape(body);
+    lastTypeInfo = makeBuiltinTypeInfo("char");
+    lastValue = llvm::ConstantInt::get(getCharType(), static_cast<uint64_t>(c), false);
+    lastValueIsPointer = false;
+    lastValueIsLValue = false;
+    lastValueIsMutable = false;
 }
 
 void CodeGen::visit(BoolLiteralASTNode& node) {
-    lastValue = builder->getInt1(node.value);
-    lastTypeName = "bool";
-    lastIsString = false;
+    if (!requireInsertBlock(node.span, "visit(BoolLiteralASTNode)")) return;
+    lastTypeInfo = makeBuiltinTypeInfo("bool");
+    lastValue = llvm::ConstantInt::get(getBoolType(), node.value ? 1ULL : 0ULL, false);
+    lastValueIsPointer = false;
+    lastValueIsLValue = false;
+    lastValueIsMutable = false;
 }
 
-void CodeGen::visit(NullLiteralASTNode&) {
-    lastValue = llvm::ConstantPointerNull::get(builder->getPtrTy());
-    lastTypeName = "*void";
-    lastIsString = false;
+void CodeGen::visit(NullLiteralASTNode& node) {
+    if (!requireInsertBlock(node.span, "visit(NullLiteralASTNode)")) return;
+    lastTypeInfo = makeBuiltinTypeInfo("void").pointerTo(true);
+    lastValue = llvm::ConstantPointerNull::get(getPtrType());
+    lastValueIsPointer = true;
+    lastValueIsLValue = false;
+    lastValueIsMutable = false;
+}
+
+
+void CodeGen::visit(StructLiteralASTNode& node) {
+    if (!requireInsertBlock(node.span, "visit(StructLiteralASTNode)")) return;
+
+    StructLayoutInfo* sl = findStructLayout(node.typeName);
+    if (!sl) {
+        reportErrorAt("C002", "Undefined struct '" + node.typeName + "'", node.span);
+        lastTypeInfo = makeBuiltinTypeInfo("i64");
+        lastValue = getDefaultZeroConstant(lastTypeInfo);
+        lastValueIsPointer = false;
+        lastValueIsLValue = false;
+        lastValueIsMutable = false;
+        return;
+    }
+
+    finalizeStructOrUnionBody(sl->name, node.span);
+    if (!sl->llvmStructType) {
+        lastTypeInfo = makeBuiltinTypeInfo(sl->name, node.span);
+        lastValue = getDefaultZeroConstant(lastTypeInfo);
+        lastValueIsPointer = false;
+        lastValueIsLValue = false;
+        lastValueIsMutable = false;
+        return;
+    }
+
+    TypeInfo structTy = makeBuiltinTypeInfo(sl->name, node.span);
+    llvm::Value* tmpAlloca = createEntryAlloca(currentFunction, sl->llvmStructType, sl->name + ".lit");
+    emitAggregateZero(tmpAlloca, sl->llvmStructType, node.span);
+
+    for (const auto& f : node.fields) {
+        auto fIt = sl->fieldIndexMap.find(f.name);
+        if (fIt == sl->fieldIndexMap.end()) {
+            reportErrorAt("C004", "Struct '" + sl->name + "' has no field named '" + f.name + "'", f.span);
+            continue;
+        }
+        const unsigned fIdx = fIt->second;
+        const TypeInfo& expectedTy = sl->fieldTypes[fIdx];
+
+        TypeInfo valTy;
+        llvm::Value* val = f.value
+            ? generateExpression(f.value.get(), &valTy, nullptr, nullptr, &expectedTy)
+            : getDefaultZeroConstant(expectedTy);
+        val = requireValue(val, valTy, f.span);
+        val = castValueToType(val, valTy, expectedTy, f.span);
+
+        llvm::Value* fieldPtr = sl->isUnion
+            ? builder->CreateBitCast(tmpAlloca, getPtrType(), "union.lit.ptr")
+            : builder->CreateStructGEP(sl->llvmStructType, tmpAlloca, fIdx, f.name + ".lit.ptr");
+
+        llvm::Type* expectedLLVM = resolveLLVMType(expectedTy);
+        if (val && val->getType()->isPointerTy() && expectedLLVM && !expectedLLVM->isPointerTy()) {
+            emitAggregateCopy(fieldPtr, val, expectedLLVM, f.span);
+        } else if (val) {
+            builder->CreateStore(val, fieldPtr);
+        }
+    }
+
+    lastTypeInfo = structTy;
+    lastValue = builder->CreateLoad(sl->llvmStructType, tmpAlloca, sl->name + ".lit.val");
+    lastValueIsPointer = false;
+    lastValueIsLValue = false;
+    lastValueIsMutable = false;
 }
 
 void CodeGen::visit(VariableASTNode& node) {
-    const VariableInfo* info = findVariable(node.name);
-    if (!info || !info->allocation) {
-        recordDiag(CodeGenDiag::makeUndefinedVariable(
-            diagFilePath_,
-            node.name,
-            collectVisibleVariableNames(),
-            nodeLine(&node),
-            nodeCol(&node),
-            diagSourceText_
-        ));
-        throw std::runtime_error("Unknown variable: " + node.name);
+    if (!requireInsertBlock(node.span, "visit(VariableASTNode)")) return;
+    if (VarBinding* b = lookupVariable(node.name)) {
+        TypeInfo ty = b->typeInfo;
+        const bool wasArray = (ty.isArray && ty.pointerDepth == 0);
+        if (wasArray) ty.isMutable = b->isMutable && !b->isConst;
+        llvm::Value* loaded = ensureRValue(b->pointer, ty, true, node.span);
+        lastTypeInfo = ty;
+        lastValue = loaded;
+        lastValueIsPointer = ty.isPointer() || ty.isStringType();
+        lastValueIsLValue = !wasArray;
+        lastValueIsMutable = b->isMutable && !b->isConst;
+        return;
     }
-    lastValue = builder->CreateLoad(
-        info->allocation->getAllocatedType(),
-        info->allocation,
-        node.name
+
+    const std::string mangled = mangleSymbolName(node.name);
+    auto fnIt = functionTable.find(mangled);
+    if (fnIt == functionTable.end()) {
+        fnIt = functionTable.find(node.name);
+    }
+    if (fnIt != functionTable.end() && fnIt->second.fn) {
+        TypeInfo ft;
+        ft.kind = TypeInfo::Kind::Function;
+        ft.name = fnIt->first;
+        ft.pointerDepth = 1;
+        ft.hasFnSignature = true;
+        ft.fnIsVariadic = fnIt->second.isVariadic;
+        ft.fnReturnType = std::make_shared<TypeInfo>(fnIt->second.returnType);
+        ft.fnParamTypes = fnIt->second.paramTypes;
+        ft.id = assignTypeId(ft);
+        lastTypeInfo = ft;
+        lastValue = fnIt->second.fn;
+        lastValueIsPointer = false;
+        lastValueIsLValue = false;
+        lastValueIsMutable = false;
+        return;
+    }
+
+    std::vector<std::string> cands;
+    collectAllCandidateNames(cands);
+    CodeGenDiagnostic d = CodeGenDiag::makeUndefinedVariable(
+        sourceFileName, node.name, cands,
+        node.span.isValid() ? node.span.start.line : 1u,
+        node.span.isValid() ? node.span.start.column : 1u,
+        sourceText, false
     );
-    lastTypeName = info->typeName;
-    lastIsString = info->isString || isStringTypeName(info->typeName);
+    if (!speculativeMode) {
+        diagnostics.push_back(std::move(d));
+        legacyErrorsDirty = true;
+    }
+    lastTypeInfo = makeBuiltinTypeInfo("i64");
+    lastValue = getDefaultZeroConstant(lastTypeInfo);
 }
 
 void CodeGen::visit(ScopeResolutionASTNode& node) {
-    if (node.path.empty()) {
-        throw std::runtime_error("Empty scope resolution path");
-    }
-
-    std::string mangled;
-    for (std::size_t i = 0; i < node.path.size(); ++i) {
-        if (i > 0) {
-            mangled += "__";
-        }
-        mangled += node.path[i];
-    }
-
-    const auto enumIt = enumConstants.find(mangled);
-    if (enumIt != enumConstants.end()) {
-        lastValue = builder->getInt32(static_cast<uint32_t>(enumIt->second));
-        lastTypeName = "i32";
-        lastIsString = false;
+    if (!requireInsertBlock(node.span, "visit(ScopeResolutionASTNode)")) return;
+    TypeInfo ty;
+    llvm::Value* rawVal = nullptr;
+    bool isPtr = false;
+    bool isLVal = false;
+    bool isMut = false;
+    if (!resolvePathValue(node.path, node.span, ty, rawVal, isPtr, isLVal, isMut)) {
+        lastTypeInfo = makeBuiltinTypeInfo("i64");
+        lastValue = getDefaultZeroConstant(lastTypeInfo);
         return;
     }
-
-    if (const VariableInfo* info = findVariable(mangled)) {
-        lastValue = builder->CreateLoad(
-            info->allocation->getAllocatedType(),
-            info->allocation,
-            mangled
-        );
-        lastTypeName = info->typeName;
-        lastIsString = info->isString || isStringTypeName(info->typeName);
-        return;
-    }
-
-    if (llvm::Function* fn = module->getFunction(mangled)) {
-        lastValue = fn;
-        lastTypeName = "*void";
-        lastIsString = false;
-        return;
-    }
-
-    throw std::runtime_error("Unknown scoped symbol: " + mangled);
+    const bool wasArray = (ty.isArray && ty.pointerDepth == 0);
+    if (wasArray) ty.isMutable = isMut;
+    llvm::Value* rval = ensureRValue(rawVal, ty, isLVal, node.span);
+    lastTypeInfo = ty;
+    lastValue = rval;
+    lastValueIsPointer = isPtr || ty.isPointer() || ty.isStringType();
+    lastValueIsLValue = isLVal && !wasArray;
+    lastValueIsMutable = isMut;
 }
 
 void CodeGen::visit(FieldAccessASTNode& node) {
-    std::string fieldTypeName;
-    bool fieldIsString = false;
-    llvm::Value* fieldPtr = getAddressOfExpression(&node, &fieldTypeName, nullptr, &fieldIsString);
-    llvm::Type* fieldTy = getTypeFromName(fieldTypeName, &node);
-    lastValue = builder->CreateLoad(fieldTy, fieldPtr, node.field);
-    lastTypeName = fieldTypeName;
-    lastIsString = fieldIsString || isStringTypeName(fieldTypeName);
-}
+    if (!requireInsertBlock(node.span, "visit(FieldAccessASTNode)")) return;
+    TypeInfo baseTy;
+    bool baseMut = false;
+    llvm::Value* baseAddr = getObjectAddress(node.object.get(), baseTy, baseMut);
 
-void CodeGen::visit(IndexASTNode& node) {
-    std::string elemTypeName;
-    bool elemIsString = false;
-    llvm::Value* elemPtr = getAddressOfExpression(&node, &elemTypeName, nullptr, &elemIsString);
-    llvm::Type* elemTy = getTypeFromName(elemTypeName, &node);
-    lastValue = builder->CreateLoad(elemTy, elemPtr, "idx.val");
-    lastTypeName = elemTypeName;
-    lastIsString = elemIsString || isStringTypeName(elemTypeName);
-}
+    TypeInfo structTy = baseTy;
+    llvm::Value* structPtr = nullptr;
+    bool objLVal = (baseAddr != nullptr);
 
-void CodeGen::visit(TryASTNode& node) {
-    std::string opTypeName;
-    bool opIsString = false;
-    llvm::Value* val = generateExpression(node.operand.get(), &opTypeName, &opIsString);
-
-    if (val->getType()->isPointerTy()) {
-        llvm::Function* fn = builder->GetInsertBlock()->getParent();
-        llvm::Value* isNull = builder->CreateIsNull(val, "try.isnull");
-        llvm::BasicBlock* nullBlock = llvm::BasicBlock::Create(*context, "try.null", fn);
-        llvm::BasicBlock* okBlock = llvm::BasicBlock::Create(*context, "try.ok", fn);
-
-        builder->CreateCondBr(isNull, nullBlock, okBlock);
-
-        builder->SetInsertPoint(nullBlock);
-        if (fn->getReturnType()->isVoidTy()) {
-            builder->CreateRetVoid();
-        } else if (fn->getReturnType()->isPointerTy()) {
-            builder->CreateRet(llvm::ConstantPointerNull::get(builder->getPtrTy()));
-        } else if (fn->getReturnType()->isIntegerTy()) {
-            builder->CreateRet(llvm::ConstantInt::get(fn->getReturnType(), 0));
-        } else if (fn->getReturnType()->isFloatingPointTy()) {
-            builder->CreateRet(llvm::ConstantFP::get(fn->getReturnType(), 0.0));
+    if (!baseAddr) {
+        TypeInfo objTy;
+        bool objMut = false;
+        llvm::Value* objVal = generateExpression(node.object.get(), &objTy, &objLVal, &objMut);
+        objVal = requireValue(objVal, objTy, node.span);
+        if (!objVal) {
+            lastTypeInfo = makeBuiltinTypeInfo("i64");
+            lastValue = getDefaultZeroConstant(lastTypeInfo);
+            return;
+        }
+        if (objTy.isPointer()) {
+            structTy = objTy.derefOnce();
+            objMut = objTy.isMutable;
+            structPtr = objVal;
+            objLVal = true;
+            emitNullCheck(structPtr, node.span);
         } else {
-            builder->CreateUnreachable();
+            structTy = objTy;
+            llvm::Type* sty = resolveLLVMType(objTy);
+            llvm::Value* tmp = createEntryAlloca(currentFunction, sty, "struct.tmp");
+            builder->CreateStore(objVal, tmp);
+            structPtr = tmp;
         }
-
-        builder->SetInsertPoint(okBlock);
+        baseMut = objMut;
+    } else if (baseTy.isPointer()) {
+        structTy = baseTy.derefOnce();
+        baseMut = baseTy.isMutable;
+        structPtr = builder->CreateLoad(getPtrType(), baseAddr, "ptr.obj.load");
+        emitNullCheck(structPtr, node.span);
+        objLVal = true;
+    } else {
+        structPtr = baseAddr;
+        objLVal = true;
     }
 
-    lastValue = val;
-    lastTypeName = opTypeName;
-    lastIsString = opIsString;
-}
-
-void CodeGen::visit(FunctionCallASTNode& node) {
-    std::string targetName = node.name;
-    if (targetName.empty() && node.callee) {
-        if (auto* sc = dynamic_cast<ScopeResolutionASTNode*>(node.callee.get())) {
-            for (std::size_t i = 0; i < sc->path.size(); ++i) {
-                if (i > 0) {
-                    targetName += "__";
-                }
-                targetName += sc->path[i];
-            }
-        }
-    }
-
-    targetName = resolveImportedOrPrefixedName(targetName);
-
-    llvm::Function* function = module->getFunction(targetName);
-    if (!function && !node.name.empty()) {
-        function = module->getFunction(node.name);
-        if (function) {
-            targetName = node.name;
-        }
-    }
-    if (!function) {
-        recordDiag(CodeGenDiag::makeUndefinedFunction(
-            diagFilePath_,
-            targetName,
-            collectKnownFunctionNames(),
-            nodeLine(&node),
-            nodeCol(&node),
-            diagSourceText_
-        ));
-        throw std::runtime_error("Unknown function: " + targetName);
-    }
-
-    if (!function->isVarArg() && function->arg_size() != node.arguments.size()) {
-        recordDiag(CodeGenDiag::makeArgCountMismatch(
-            diagFilePath_,
-            targetName,
-            function->arg_size(),
-            node.arguments.size(),
-            nodeLine(&node),
-            nodeCol(&node),
-            diagSourceText_
-        ));
-        throw std::runtime_error(
-            "Incorrect number of arguments in function call: " + targetName
-        );
-    }
-
-    const auto fnIt = functionTable.find(targetName);
-    const FunctionInfo* fnInfo =
-        (fnIt != functionTable.end()) ? &fnIt->second : nullptr;
-
-    std::vector<llvm::Value*> arguments;
-    arguments.reserve(node.arguments.size());
-
-    for (std::size_t i = 0; i < node.arguments.size(); ++i) {
-        llvm::Value* argument = generateExpression(node.arguments[i].get());
-        if (i < function->arg_size()) {
-            llvm::Type* expectedType = function->getFunctionType()->getParamType(i);
-            const std::string expectedParamTypeName =
-                (fnInfo && i < fnInfo->paramTypeNames.size() && !fnInfo->paramTypeNames[i].empty())
-                    ? fnInfo->paramTypeNames[i]
-                    : inferTypeNameFromLLVMType(expectedType);
-
-            if (argument->getType() != expectedType) {
-                argument = castValueToType(
-                    argument,
-                    expectedParamTypeName,
-                    expectedType,
-                    node.arguments[i].get()
-                );
-            }
-        }
-        arguments.push_back(argument);
-    }
-
-    if (function->getReturnType()->isVoidTy()) {
-        builder->CreateCall(function, arguments);
-        lastValue = llvm::ConstantInt::get(builder->getInt64Ty(), 0);
-        lastTypeName = "i64";
-        lastIsString = false;
+    if (structTy.isPointer() || structTy.isArray) {
+        reportErrorAt("C007", "Field access on non-struct type '" + structTy.toString() + "'", node.span);
+        lastTypeInfo = makeBuiltinTypeInfo("i64");
+        lastValue = getDefaultZeroConstant(lastTypeInfo);
         return;
     }
 
-    lastValue = builder->CreateCall(function, arguments, "calltmp");
-    lastTypeName = (fnInfo && !fnInfo->returnTypeName.empty())
-        ? fnInfo->returnTypeName
-        : inferTypeNameFromLLVMType(lastValue->getType(), false, fnInfo && fnInfo->returnIsString);
-    lastIsString = (fnInfo && fnInfo->returnIsString) || isStringTypeName(lastTypeName);
+    StructLayoutInfo* sl = findStructLayout(structTy.name);
+    if (!sl || !sl->bodyFinalized || !sl->llvmStructType) {
+        reportErrorAt("C007", "Missing struct/union layout for '" + structTy.name + "'", node.span);
+        lastTypeInfo = makeBuiltinTypeInfo("i64");
+        lastValue = getDefaultZeroConstant(lastTypeInfo);
+        return;
+    }
+
+    const auto fIt = sl->fieldIndexMap.find(node.field);
+    if (fIt == sl->fieldIndexMap.end()) {
+        reportErrorAt("C007", "Unknown field '" + node.field + "' in '" + sl->name + "'", node.span);
+        lastTypeInfo = makeBuiltinTypeInfo("i64");
+        lastValue = getDefaultZeroConstant(lastTypeInfo);
+        return;
+    }
+
+    const unsigned fIdx = fIt->second;
+    TypeInfo fieldTy = sl->fieldTypes[fIdx];
+    llvm::Value* fieldPtr = sl->isUnion
+        ? builder->CreateBitCast(structPtr, getPtrType(), "union.field.ptr")
+        : builder->CreateStructGEP(sl->llvmStructType, structPtr, fIdx, "field.ptr");
+
+    const bool writable = isStructFieldWritable(baseMut, fieldTy.isMutable);
+    const bool wasArray = (fieldTy.isArray && fieldTy.pointerDepth == 0);
+    if (wasArray) fieldTy.isMutable = writable;
+    llvm::Value* loaded = ensureRValue(fieldPtr, fieldTy, true, node.span);
+
+    lastTypeInfo = fieldTy;
+    lastValue = loaded;
+    lastValueIsPointer = fieldTy.isPointer() || fieldTy.isStringType();
+    lastValueIsLValue = objLVal && !wasArray;
+    lastValueIsMutable = writable;
+}
+
+void CodeGen::visit(IndexASTNode& node) {
+    if (!requireInsertBlock(node.span, "visit(IndexASTNode)")) return;
+    TypeInfo baseTy;
+    bool baseLVal = false;
+    bool baseMut = false;
+    llvm::Value* baseVal = generateExpression(node.target.get(), &baseTy, &baseLVal, &baseMut);
+    baseVal = requireValue(baseVal, baseTy, node.target ? node.target->span : node.span);
+
+    TypeInfo idxTy;
+    llvm::Value* idxVal = generateExpression(node.index.get(), &idxTy);
+    idxVal = requireValue(idxVal, idxTy, node.index ? node.index->span : node.span);
+    idxVal = castValueToType(idxVal, idxTy, makeBuiltinTypeInfo("isize"), node.index ? node.index->span : node.span, true);
+
+    if (baseTy.isStringType()) {
+        emitStringIndexBoundsCheck(baseVal, idxVal, node.span);
+        llvm::Value* chPtr = builder->CreateGEP(getInt8Type(), baseVal, {idxVal}, "str.idx.ptr");
+        llvm::Value* chVal = builder->CreateLoad(getCharType(), chPtr, "str.idx.val");
+        emitFreeIfTempString(baseVal);
+        lastTypeInfo = makeBuiltinTypeInfo("char");
+        lastValue = chVal;
+        lastValueIsPointer = false;
+        lastValueIsLValue = false;
+        lastValueIsMutable = false;
+        return;
+    }
+
+    const TypeInfo realTy = realArrayType(baseVal, baseTy);
+    if (baseTy.isArray && baseTy.pointerDepth == 0) {
+        if (!baseTy.hasArraySize) {
+            reportErrorAt("C011", "Cannot index unsized array", node.span);
+        } else {
+            emitBoundsCheck(idxVal, baseTy.arraySize, node.span);
+        }
+        llvm::Value* arrPtr = baseVal;
+        if (!baseLVal) {
+            llvm::Value* tmp = createEntryAlloca(currentFunction, resolveLLVMType(baseTy), "arr.tmp");
+            if (baseVal) builder->CreateStore(baseVal, tmp);
+            arrPtr = tmp;
+        }
+        llvm::Value* elemPtr = builder->CreateGEP(resolveLLVMType(baseTy), arrPtr, {llvm::ConstantInt::get(getIntPtrType(), 0), idxVal}, "arr.elem.ptr");
+        TypeInfo elemTy = baseTy.elementType ? *baseTy.elementType : makeBuiltinTypeInfo("i64");
+        const bool wasArray = (elemTy.isArray && elemTy.pointerDepth == 0);
+        if (wasArray) elemTy.isMutable = baseMut;
+        llvm::Value* elemVal = ensureRValue(elemPtr, elemTy, true, node.span);
+        lastTypeInfo = elemTy;
+        lastValue = elemVal;
+        lastValueIsPointer = elemTy.isPointer() || elemTy.isStringType();
+        lastValueIsLValue = baseLVal && !wasArray;
+        lastValueIsMutable = baseMut;
+        return;
+    }
+
+    if (realTy.isArray && realTy.pointerDepth == 0 && baseTy.isPointer()) {
+        if (!realTy.hasArraySize) {
+            reportErrorAt("C011", "Cannot index unsized array", node.span);
+        } else {
+            emitBoundsCheck(idxVal, realTy.arraySize, node.span);
+        }
+        TypeInfo elemTy = realTy.elementType ? *realTy.elementType : baseTy.derefOnce();
+        llvm::Type* llvmElemTy = resolveLLVMType(elemTy);
+        if (!llvmElemTy || llvmElemTy->isVoidTy()) llvmElemTy = getInt8Type();
+        llvm::Value* elemPtr = builder->CreateGEP(llvmElemTy, baseVal, {idxVal}, "arr.elem.ptr");
+        const bool writable = realTy.isMutable;
+        const bool wasArray = (elemTy.isArray && elemTy.pointerDepth == 0);
+        if (wasArray) elemTy.isMutable = writable;
+        llvm::Value* elemVal = ensureRValue(elemPtr, elemTy, true, node.span);
+        lastTypeInfo = elemTy;
+        lastValue = elemVal;
+        lastValueIsPointer = elemTy.isPointer() || elemTy.isStringType();
+        lastValueIsLValue = !wasArray;
+        lastValueIsMutable = writable;
+        return;
+    }
+
+    if (baseTy.isPointer()) {
+        emitNullCheck(baseVal, node.span);
+        TypeInfo elemTy = baseTy.derefOnce();
+        llvm::Type* llvmElemTy = resolveLLVMType(elemTy);
+        if (!llvmElemTy || llvmElemTy->isVoidTy()) llvmElemTy = getInt8Type();
+        llvm::Value* elemPtr = builder->CreateGEP(llvmElemTy, baseVal, {idxVal}, "ptr.elem.ptr");
+        const bool writable = baseTy.isMutable;
+        const bool wasArray = (elemTy.isArray && elemTy.pointerDepth == 0);
+        llvm::Value* elemVal = ensureRValue(elemPtr, elemTy, true, node.span);
+        lastTypeInfo = elemTy;
+        lastValue = elemVal;
+        lastValueIsPointer = elemTy.isPointer() || elemTy.isStringType();
+        lastValueIsLValue = !wasArray;
+        lastValueIsMutable = writable;
+        return;
+    }
+
+    reportErrorAt("C011", "Invalid indexing target", node.span);
+    lastTypeInfo = makeBuiltinTypeInfo("i64");
+    lastValue = getDefaultZeroConstant(lastTypeInfo);
+    lastValueIsPointer = false;
+    lastValueIsLValue = false;
+    lastValueIsMutable = false;
+}
+
+void CodeGen::visit(TryASTNode& node) {
+    if (!requireInsertBlock(node.span, "visit(TryASTNode)")) return;
+    TypeInfo opTy;
+    llvm::Value* opVal = generateExpression(node.operand.get(), &opTy);
+    opVal = requireValue(opVal, opTy, node.span);
+    if (!opVal || !opVal->getType()->isPointerTy()) {
+        reportErrorAt("C012", "Operator '?' requires a pointer operand", node.span);
+        lastTypeInfo = makeBuiltinTypeInfo("i64");
+        lastValue = getDefaultZeroConstant(lastTypeInfo);
+        return;
+    }
+
+    if (!currentFunctionIsVoid && !currentFunctionReturnType.isPointer() && !currentFunctionReturnType.isStringType()) {
+        reportErrorAt("C005", "Operator '?' used in function with non-pointer return type '" + currentFunctionReturnType.toString() + "'", node.span);
+        lastTypeInfo = opTy;
+        lastValue = opVal;
+        return;
+    }
+
+    llvm::Value* isNull = builder->CreateIsNull(opVal, "try.isnull");
+    llvm::BasicBlock* errBB = llvm::BasicBlock::Create(context, "try.null", currentFunction);
+    llvm::BasicBlock* okBB = llvm::BasicBlock::Create(context, "try.ok", currentFunction);
+    builder->CreateCondBr(isNull, errBB, okBB);
+
+    builder->SetInsertPoint(errBB);
+    if (currentFunction && currentFunction->getName() == "main") {
+        emitRuntimePanicTrap("null propagated from '?' in main", "try.main");
+    } else if (currentFunctionIsVoid) {
+        builder->CreateRetVoid();
+    } else {
+        builder->CreateRet(getNullConstantForType(currentFunctionReturnType));
+    }
+
+    builder->SetInsertPoint(okBB);
+    lastTypeInfo = opTy;
+    lastValue = opVal;
+    lastValueIsPointer = true;
+    lastValueIsLValue = false;
+    lastValueIsMutable = false;
+}
+
+void CodeGen::visit(FunctionCallASTNode& node) {
+    if (!requireInsertBlock(node.span, "visit(FunctionCallASTNode)")) return;
+
+    std::string targetFnName = node.name;
+    llvm::Value* implicitSelfObj = nullptr;
+    TypeInfo implicitSelfTy;
+    bool implicitSelfMut = false;
+    bool hasImplicitSelf = false;
+    bool callingFunctionPointerVar = false;
+    llvm::Value* indirectCalleePtr = nullptr;
+    TypeInfo indirectCalleeTy;
+
+    if ( node.callee) {
+        targetFnName.clear();
+        if (auto* sc = dynamic_cast<ScopeResolutionASTNode*>(node.callee.get())) {
+            const auto cands = getPathCandidates(sc->path);
+            for (const auto& c : cands) {
+                if (functionTable.count(c) != 0) {
+                    targetFnName = c;
+                    break;
+                }
+            }
+            if (targetFnName.empty()) targetFnName = joinPath(sc->path, "__");
+        } else if (auto* v = dynamic_cast<VariableASTNode*>(node.callee.get())) {
+            const std::string mangled = mangleSymbolName(v->name);
+            if (functionTable.count(mangled) != 0 || functionTable.count(v->name) != 0) {
+                targetFnName = v->name;
+            } else if (VarBinding* vb = lookupVariable(v->name)) {
+                targetFnName = v->name;
+                if (vb->typeInfo.kind == TypeInfo::Kind::Function) {
+                    callingFunctionPointerVar = true;
+                    indirectCalleeTy = vb->typeInfo;
+                    indirectCalleePtr = builder->CreateLoad(getPtrType(), vb->pointer, v->name + ".fnptr");
+                }
+            } else {
+                targetFnName = v->name;
+            }
+        } else if (auto* fld = dynamic_cast<FieldAccessASTNode*>(node.callee.get())) {
+            TypeInfo objTy;
+            bool objMut = false;
+            llvm::Value* objAddr = getObjectAddress(fld->object.get(), objTy, objMut);
+            if (objAddr) {
+                if (objTy.isPointer()) {
+                    llvm::Value* loadedPtr = builder->CreateLoad(getPtrType(), objAddr, "self.ptr.load");
+                    emitNullCheck(loadedPtr, fld->object ? fld->object->span : node.span);
+                    implicitSelfObj = loadedPtr;
+                    implicitSelfTy = objTy;
+                    implicitSelfMut = objTy.isMutable;
+                } else {
+                    implicitSelfObj = objAddr;
+                    implicitSelfTy = objTy.pointerTo(objMut);
+                    implicitSelfMut = objMut;
+                }
+            } else {
+                bool objLVal = false;
+                llvm::Value* objVal = generateExpression(fld->object.get(), &objTy, &objLVal, &objMut);
+                objVal = requireValue(objVal, objTy, fld->object ? fld->object->span : node.span);
+                if (objTy.isPointer()) {
+                    emitNullCheck(objVal, fld->object ? fld->object->span : node.span);
+                    implicitSelfObj = objVal;
+                    implicitSelfTy = objTy;
+                    implicitSelfMut = objTy.isMutable;
+                } else {
+                    llvm::Value* tmp = createEntryAlloca(currentFunction, resolveLLVMType(objTy), "self.tmp.addr");
+                    builder->CreateStore(objVal, tmp);
+                    implicitSelfObj = tmp;
+                    implicitSelfTy = objTy.pointerTo(objMut);
+                    implicitSelfMut = objMut;
+                }
+            }
+
+            TypeInfo ownerTy = implicitSelfTy.isPointer() ? implicitSelfTy.derefOnce() : implicitSelfTy;
+            if (!ownerTy.name.empty()) {
+                const std::string mSym = methodSymbolName(ownerTy.name, fld->field);
+                if (functionTable.count(mSym) != 0) {
+                    targetFnName = mSym;
+                    hasImplicitSelf = true;
+                }
+            }
+            if (targetFnName.empty()) {
+                StructLayoutInfo* sl = findStructLayout(ownerTy.name);
+                if (sl && sl->bodyFinalized && sl->llvmStructType) {
+                    const auto fIt = sl->fieldIndexMap.find(fld->field);
+                    if (fIt != sl->fieldIndexMap.end()) {
+                        const unsigned fIdx = fIt->second;
+                        const TypeInfo& fTy = sl->fieldTypes[fIdx];
+                        if (fTy.kind == TypeInfo::Kind::Function) {
+                            llvm::Value* fieldPtr = sl->isUnion
+                                ? builder->CreateBitCast(implicitSelfObj, getPtrType(), "union.fn.ptr")
+                                : builder->CreateStructGEP(sl->llvmStructType, implicitSelfObj, fIdx, "field.fn.ptr");
+                            callingFunctionPointerVar = true;
+                            indirectCalleeTy = fTy;
+                            indirectCalleePtr = builder->CreateLoad(getPtrType(), fieldPtr, fld->field + ".fnptr");
+                        }
+                    }
+                }
+            }
+
+            if (targetFnName.empty() && !callingFunctionPointerVar) {
+                targetFnName = fld->field;
+            }
+
+        } else {
+            TypeInfo cTy;
+            llvm::Value* cVal = generateExpression(node.callee.get(), &cTy);
+            if (cVal && cTy.kind == TypeInfo::Kind::Function && cVal->getType()->isPointerTy()) {
+                callingFunctionPointerVar = true;
+                indirectCalleeTy = cTy;
+                indirectCalleePtr = cVal;
+            }
+        }
+    }
+
+    if (callingFunctionPointerVar && indirectCalleePtr) {
+        TypeInfo retTy = makeBuiltinTypeInfo("i64");
+        std::vector<TypeInfo> sigParams;
+        bool hasKnownSig = false;
+        bool sigVariadic = false;
+
+        if (indirectCalleeTy.hasFnSignature && indirectCalleeTy.fnReturnType) {
+            retTy = *indirectCalleeTy.fnReturnType;
+            sigParams = indirectCalleeTy.fnParamTypes;
+            sigVariadic = indirectCalleeTy.fnIsVariadic;
+            hasKnownSig = true;
+        } else if (!indirectCalleeTy.name.empty()) {
+            auto fIt = functionTable.find(indirectCalleeTy.name);
+            if (fIt != functionTable.end()) {
+                retTy = fIt->second.returnType;
+                sigParams = fIt->second.paramTypes;
+                sigVariadic = fIt->second.isVariadic;
+                hasKnownSig = true;
+            }
+        }
+
+        if (!hasKnownSig) {
+            reportErrorAt("C012", "Cannot call function pointer '" + targetFnName + "' with unknown signature", node.span);
+            lastTypeInfo = retTy;
+            lastValue = getDefaultZeroConstant(retTy);
+            lastValueIsPointer = false;
+            lastValueIsLValue = false;
+            lastValueIsMutable = false;
+            return;
+        }
+        if (hasKnownSig && !sigVariadic && node.arguments.size() != sigParams.size()) {
+            reportErrorAt(
+                "C009",
+                "Function pointer '" + targetFnName + "' expects " + std::to_string(sigParams.size()) +
+                " argument(s), but got " + std::to_string(node.arguments.size()),
+                node.span
+            );
+            lastTypeInfo = retTy;
+            lastValue = (retTy.kind == TypeInfo::Kind::Void && retTy.pointerDepth == 0 && !retTy.isArray)
+                ? nullptr
+                : getDefaultZeroConstant(retTy);
+            lastValueIsPointer = false;
+            lastValueIsLValue = false;
+            lastValueIsMutable = false;
+            return;
+        }
+
+        emitNullCheck(indirectCalleePtr, node.span);
+
+        std::vector<llvm::Value*> callArgs;
+        std::vector<llvm::Type*> llvmParams;
+        callArgs.reserve(node.arguments.size());
+        llvmParams.reserve(node.arguments.size());
+
+        for (std::size_t i = 0; i < node.arguments.size(); ++i) {
+            const TypeInfo* expPtr = (hasKnownSig && i < sigParams.size()) ? &sigParams[i] : nullptr;
+            TypeInfo argTy;
+            llvm::Value* argVal = generateExpression(node.arguments[i].get(), &argTy, nullptr, nullptr, expPtr);
+            const Span argSpan = node.arguments[i] ? node.arguments[i]->span : node.span;
+            argVal = requireValue(argVal, argTy, argSpan);
+
+            if (expPtr) {
+                llvm::Type* expectedLLVMTy = resolveLLVMType(*expPtr);
+                if (expPtr->isArray && expPtr->pointerDepth == 0 && argVal->getType()->isPointerTy()) {
+                    const TypeInfo realSrc = realArrayType(argVal, argTy);
+                    if (areArrayTypesCompatible(*expPtr, realSrc, argSpan)) {
+                        llvm::Type* realSrcLLVM = resolveLLVMType(realSrc);
+                        if (realSrcLLVM && realSrcLLVM->isArrayTy() &&
+                            module->getDataLayout().getTypeAllocSize(realSrcLLVM) >=
+                            module->getDataLayout().getTypeAllocSize(expectedLLVMTy)) {
+                            argVal = builder->CreateLoad(expectedLLVMTy, argVal, "arg.arr");
+                        } else {
+                            reportErrorAt("C011", "Source array allocation is smaller than destination array parameter", argSpan);
+                            argVal = llvm::Constant::getNullValue(expectedLLVMTy);
+                        }
+                    } else {
+                        argVal = llvm::Constant::getNullValue(expectedLLVMTy);
+                    }
+                } else {
+                    argVal = castValueToType(argVal, argTy, *expPtr, argSpan);
+                }
+                llvmParams.push_back(expectedLLVMTy ? expectedLLVMTy : getPtrType());
+            } else if (hasKnownSig && sigVariadic) {
+                argVal = promoteVariadicArg(argVal, argTy, argSpan);
+            } else {
+                llvmParams.push_back(argVal->getType());
+            }
+            consumeTempString(argVal);
+            callArgs.push_back(argVal);
+        }
+
+        llvm::Type* llvmRet = resolveLLVMType(retTy);
+        if (!llvmRet) llvmRet = getVoidType();
+        llvm::FunctionType* callFnTy = llvm::FunctionType::get(llvmRet, llvmParams, sigVariadic);
+        const bool isVoidCall = llvmRet->isVoidTy();
+        llvm::Value* callRes = builder->CreateCall(callFnTy, indirectCalleePtr, callArgs, isVoidCall ? "" : "fptrcall");
+
+        if (isVoidCall) {
+            lastTypeInfo = makeBuiltinTypeInfo("void");
+            lastValue = nullptr;
+        } else {
+            lastTypeInfo = retTy;
+            lastValue = callRes;
+        }
+        lastValueIsPointer = lastTypeInfo.isPointer() || lastTypeInfo.isStringType();
+        lastValueIsLValue = false;
+        lastValueIsMutable = false;
+        return;
+    }
+
+    if (!callingFunctionPointerVar &&
+        functionTable.count(mangleSymbolName(targetFnName)) == 0 &&
+        functionTable.count(targetFnName) == 0) {
+        auto gIt = genericFunctions.find(mangleSymbolName(targetFnName));
+        if (gIt == genericFunctions.end()) {
+            gIt = genericFunctions.find(targetFnName);
+        }
+        if (gIt != genericFunctions.end() && gIt->second) {
+            FunctionASTNode* gFn = gIt->second;
+            std::vector<TypeInfo> inferredArgs;
+            inferredArgs.reserve(gFn->genericParams.size());
+            for (const std::string& gp : gFn->genericParams) {
+                TypeInfo boundTy;
+                bool found = false;
+                if (activeExpectedType &&
+                    (gFn->returnTypeSpec.name == gp || gFn->returnType == gp)) {
+                    boundTy = *activeExpectedType;
+                    found = true;
+                }
+                if (!found) {
+                    for (std::size_t i = 0; i < gFn->parameters.size() && i < node.arguments.size(); ++i) {
+                        const auto& p = gFn->parameters[i];
+                        if (p && (p->typeSpec.name == gp || p->type == gp)) {
+                            boundTy = typeOfExprNoEmit(node.arguments[i].get());
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                if (!found) boundTy = makeBuiltinTypeInfo("i64", node.span);
+                inferredArgs.push_back(boundTy);
+            }
+            targetFnName = instantiateGenericFunction(
+                gFn, mangleSymbolName(gFn->name), inferredArgs, node.span
+            );
+        }
+    }
+
+    const std::string mangled = mangleSymbolName(targetFnName);
+    auto metaIt = functionTable.find(mangled);
+    if (metaIt == functionTable.end()) {
+        metaIt = functionTable.find(targetFnName);
+    }
+
+    FunctionMeta* meta = (metaIt != functionTable.end()) ? &metaIt->second : nullptr;
+    llvm::Function* calleeFn = meta ? meta->fn : module->getFunction(mangled);
+    if (!calleeFn) calleeFn = module->getFunction(targetFnName);
+
+    if (!calleeFn) {
+        std::vector<std::string> cands;
+        collectAllCandidateNames(cands);
+        CodeGenDiagnostic d = CodeGenDiag::makeUndefinedFunction(
+            sourceFileName, targetFnName, cands,
+            node.span.isValid() ? node.span.start.line : 1u,
+            node.span.isValid() ? node.span.start.column : 1u,
+            sourceText, false
+        );
+        if (!speculativeMode) {
+            diagnostics.push_back(std::move(d));
+            legacyErrorsDirty = true;
+        }
+        lastTypeInfo = makeBuiltinTypeInfo("i64");
+        lastValue = getDefaultZeroConstant(lastTypeInfo);
+        return;
+    }
+
+    const bool prependSelf = hasImplicitSelf && meta && meta->isMethod;
+    const std::size_t totalPassedArgs = node.arguments.size() + (prependSelf ? 1u : 0u);
+
+    llvm::FunctionType* fnTy = calleeFn->getFunctionType();
+    if (fnTy->isVarArg() && totalPassedArgs < fnTy->getNumParams()) {
+        reportErrorAt("C009",
+            "Function '" + targetFnName + "' expects at least " + std::to_string(fnTy->getNumParams()) +
+            " argument(s), but got " + std::to_string(totalPassedArgs), node.span);
+        lastTypeInfo = meta ? meta->returnType : makeBuiltinTypeInfo("i64");
+        lastValue = fnTy->getReturnType()->isVoidTy() ? nullptr : getDefaultZeroConstant(lastTypeInfo);
+        lastValueIsPointer = false; lastValueIsLValue = false; lastValueIsMutable = false;
+        return;
+    }
+    if (meta && !meta->isVariadic && totalPassedArgs != meta->paramTypes.size()) {
+        reportErrorAt(
+            "C009",
+            "Function '" + targetFnName + "' expects " + std::to_string(meta->paramTypes.size()) +
+            " argument(s), but got " + std::to_string(totalPassedArgs),
+            node.span
+        );
+        lastTypeInfo = meta->returnType;
+        lastValue = fnTy->getReturnType()->isVoidTy() ? nullptr : getDefaultZeroConstant(lastTypeInfo);
+        return;
+    }
+    if (!meta && !fnTy->isVarArg() && totalPassedArgs != fnTy->getNumParams()) {
+        reportErrorAt(
+            "C009",
+            "Function '" + targetFnName + "' expects " + std::to_string(fnTy->getNumParams()) +
+            " argument(s), but got " + std::to_string(totalPassedArgs),
+            node.span
+        );
+        lastTypeInfo = makeBuiltinTypeInfo("i64");
+        lastValue = fnTy->getReturnType()->isVoidTy() ? nullptr : getDefaultZeroConstant(lastTypeInfo);
+        return;
+    }
+
+    std::vector<llvm::Value*> callArgs;
+    callArgs.reserve(totalPassedArgs);
+    std::size_t argSlot = 0;
+
+    if (prependSelf) {
+        TypeInfo expectedSelfTy = (meta && !meta->paramTypes.empty()) ? meta->paramTypes[0] : implicitSelfTy;
+        if (expectedSelfTy.isMutable && !implicitSelfMut) {
+            reportErrorAt("C002", "Cannot call '&mut self' method on immutable receiver", node.span);
+        }
+        llvm::Value* selfArgVal = castValueToType(implicitSelfObj, implicitSelfTy, expectedSelfTy, node.span);
+        callArgs.push_back(selfArgVal);
+        ++argSlot;
+    }
+
+    for (std::size_t i = 0; i < node.arguments.size(); ++i, ++argSlot) {
+        const TypeInfo* expPtr = (meta && argSlot < meta->paramTypes.size()) ? &meta->paramTypes[argSlot] : nullptr;
+        TypeInfo argTy;
+        llvm::Value* argVal = generateExpression(node.arguments[i].get(), &argTy, nullptr, nullptr, expPtr);
+        const Span argSpan = node.arguments[i] ? node.arguments[i]->span : node.span;
+        argVal = requireValue(argVal, argTy, argSpan);
+        if (argSlot < fnTy->getNumParams()) {
+            llvm::Type* expectedLLVMTy = fnTy->getParamType(static_cast<unsigned>(argSlot));
+            TypeInfo expectedTy = expPtr ? *expPtr : argTy;
+            if (expectedTy.isArray && expectedTy.pointerDepth == 0 && argVal->getType()->isPointerTy()) {
+                const TypeInfo realSrc = realArrayType(argVal, argTy);
+                if (areArrayTypesCompatible(expectedTy, realSrc, argSpan)) {
+                    llvm::Type* realSrcLLVM = resolveLLVMType(realSrc);
+                    if (realSrcLLVM && realSrcLLVM->isArrayTy() &&
+                        module->getDataLayout().getTypeAllocSize(realSrcLLVM) >=
+                        module->getDataLayout().getTypeAllocSize(expectedLLVMTy)) {
+                        argVal = builder->CreateLoad(expectedLLVMTy, argVal, "arg.arr");
+                    } else {
+                        reportErrorAt("C011", "Source array allocation is smaller than destination array parameter", argSpan);
+                        argVal = llvm::Constant::getNullValue(expectedLLVMTy);
+                    }
+                } else {
+                    argVal = llvm::Constant::getNullValue(expectedLLVMTy);
+                }
+            } else {
+                argVal = castValueToType(argVal, argTy, expectedTy, argSpan);
+            }
+        } else if (fnTy->isVarArg()) {
+            argVal = promoteVariadicArg(argVal, argTy, argSpan);
+        }
+        consumeTempString(argVal);
+        callArgs.push_back(argVal);
+    }
+
+    const bool isVoidCall = fnTy->getReturnType()->isVoidTy();
+    llvm::Value* callRes = builder->CreateCall(fnTy, calleeFn, callArgs, isVoidCall ? "" : "calltmp");
+
+    TypeInfo retTy = meta ? meta->returnType : makeBuiltinTypeInfo("void");
+    if (isVoidCall) {
+        lastTypeInfo = makeBuiltinTypeInfo("void");
+        lastValue = nullptr;
+    } else {
+        lastTypeInfo = retTy;
+        lastValue = callRes;
+    }
+    lastValueIsPointer = lastTypeInfo.isPointer() || lastTypeInfo.isStringType();
+    lastValueIsLValue = false;
+    lastValueIsMutable = false;
 }
 
 void CodeGen::visit(UnaryASTNode& node) {
+    if (!requireInsertBlock(node.span, "visit(UnaryASTNode)")) return;
+
     if (node.op == "&") {
-        std::string addrType;
-        bool addrIsString = false;
-        lastValue = getAddressOfExpression(node.operand.get(), &addrType, nullptr, &addrIsString);
-        lastTypeName = addrIsString ? "string" : ("*" + addrType);
-        lastIsString = addrIsString;
+        TypeInfo ptrTy;
+        bool isMut = false;
+        llvm::Value* addr = generateAddressOfExpression(node.operand.get(), &ptrTy, &isMut);
+        lastTypeInfo = ptrTy;
+        lastValue = addr;
+        lastValueIsPointer = true;
+        lastValueIsLValue = false;
+        lastValueIsMutable = false;
         return;
     }
 
     if (node.op == "*") {
-        std::string operandTypeName;
-        bool operandIsString = false;
-        llvm::Value* ptrVal = generateExpression(
-            node.operand.get(),
-            &operandTypeName,
-            &operandIsString
-        );
-        if (!ptrVal->getType()->isPointerTy()) {
-            throw std::runtime_error("Dereference '*' requires a pointer operand");
+        TypeInfo ptrTy;
+        bool isMut = false;
+        llvm::Value* ptrVal = generateExpression(node.operand.get(), &ptrTy, nullptr, &isMut);
+        ptrVal = requireValue(ptrVal, ptrTy, node.span);
+        if (!ptrVal || !ptrVal->getType()->isPointerTy()) {
+            reportErrorAt("C010", "Dereference requires a pointer expression", node.span);
+            lastTypeInfo = makeBuiltinTypeInfo("i64");
+            lastValue = getDefaultZeroConstant(lastTypeInfo);
+            return;
         }
-        std::string pointeeTypeName = operandIsString
-            ? std::string("char")
-            : inferPointeeTypeName(operandTypeName);
-        if (auto* varExpr = dynamic_cast<VariableASTNode*>(node.operand.get())) {
-            if (const VariableInfo* vInfo = findVariable(varExpr->name)) {
-                if (!vInfo->pointeeTypeName.empty()) {
-                    pointeeTypeName = vInfo->pointeeTypeName;
-                }
-            }
+        if (ptrTy.isStringType()) {
+            emitNullCheck(ptrVal, node.span);
+            llvm::Value* chVal = builder->CreateLoad(getCharType(), ptrVal, "str.deref.char");
+            lastTypeInfo = makeBuiltinTypeInfo("char");
+            lastValue = chVal;
+            lastValueIsPointer = false;
+            lastValueIsLValue = false;
+            lastValueIsMutable = false;
+            return;
         }
-        llvm::Type* pointeeTy = getTypeFromName(pointeeTypeName, &node);
-        if (pointeeTy->isVoidTy()) {
-            pointeeTy = builder->getInt8Ty();
-            pointeeTypeName = "i8";
+        emitNullCheck(ptrVal, node.span);
+        TypeInfo elemTy = ptrTy.derefOnce();
+        if (elemTy.kind == TypeInfo::Kind::Void && elemTy.pointerDepth == 0 && !elemTy.isArray) {
+            elemTy = makeBuiltinTypeInfo("u8");
         }
-        lastValue = builder->CreateLoad(pointeeTy, ptrVal, "dereftmp");
-        lastTypeName = pointeeTypeName;
-        lastIsString = isStringTypeName(pointeeTypeName);
+        const bool writable = ptrTy.isMutable;
+        const bool wasArray = (elemTy.isArray && elemTy.pointerDepth == 0);
+        llvm::Value* loaded = ensureRValue(ptrVal, elemTy, true, node.span);
+        lastTypeInfo = elemTy;
+        lastValue = loaded;
+        lastValueIsPointer = elemTy.isPointer() || elemTy.isStringType();
+        lastValueIsLValue = !wasArray;
+        lastValueIsMutable = writable;
         return;
     }
 
-    std::string operandTypeName;
-    bool operandIsString = false;
-    llvm::Value* operand = generateExpression(
-        node.operand.get(),
-        &operandTypeName,
-        &operandIsString
-    );
-
-    if (node.op == "not") {
-        if (!operand->getType()->isIntegerTy(1)) {
-            recordDiag(CodeGenDiag::makeUnsupportedOperator(
-                diagFilePath_,
-                node.op,
-                operandTypeName,
-                {},
-                nodeLine(&node),
-                nodeCol(&node),
-                diagSourceText_
-            ));
-            throw std::runtime_error(
-                "'not' requires a comparison or logical expression"
-            );
+    if (node.op == "-") {
+        if (auto* num = dynamic_cast<NumberASTNode*>(node.operand.get())) {
+            if (num->literalKind != TokenType::FLOAT_LITERAL && num->value.find('.') == std::string::npos) {
+                uint64_t mag = 0;
+                bool neg = false;
+                if (parseIntLiteral(num->value, mag, neg)) {
+                    emitSignedIntegerLiteral(mag, !neg, node.span);
+                    return;
+                }
+            }
         }
-        lastValue = builder->CreateNot(operand, "nottmp");
-        lastTypeName = "bool";
-        lastIsString = false;
+        TypeInfo opTy;
+        llvm::Value* opVal = generateExpression(node.operand.get(), &opTy, nullptr, nullptr, activeExpectedType);
+        opVal = requireValue(opVal, opTy, node.span);
+        if (opVal->getType()->isFloatingPointTy()) {
+            lastTypeInfo = opTy;
+            lastValue = builder->CreateFNeg(opVal, "fneg");
+            lastValueIsPointer = false;
+            lastValueIsLValue = false;
+            lastValueIsMutable = false;
+            return;
+        }
+        if (opVal->getType()->isIntegerTy()) {
+            llvm::Value* zero = llvm::Constant::getNullValue(opVal->getType());
+            lastTypeInfo = opTy;
+            lastValue = emitSubOverflowCheck(zero, opVal, isSignedIntType(opTy), node.span);
+            lastValueIsPointer = false;
+            lastValueIsLValue = false;
+            lastValueIsMutable = false;
+            return;
+        }
+        reportErrorAt("C005", "Unary '-' requires a numeric operand", node.span);
+        lastTypeInfo = makeBuiltinTypeInfo("i64");
+        lastValue = getDefaultZeroConstant(lastTypeInfo);
+        return;
+    }
+
+    if (node.op == "+") {
+        TypeInfo opTy;
+        llvm::Value* opVal = generateExpression(node.operand.get(), &opTy, nullptr, nullptr, activeExpectedType);
+        opVal = requireValue(opVal, opTy, node.span);
+        if (!isNumericType(opTy) && !opTy.isIntegerLike()) {
+            reportErrorAt("C005", "Unary '+' requires a numeric operand", node.span);
+        }
+        lastTypeInfo = opTy;
+        lastValue = opVal;
+        lastValueIsPointer = opTy.isPointer() || opTy.isStringType();
+        lastValueIsLValue = false;
+        lastValueIsMutable = false;
+        return;
+    }
+
+    if (node.op == "not" || node.op == "!") {
+        TypeInfo opTy;
+        llvm::Value* opVal = generateExpression(node.operand.get(), &opTy);
+        opVal = requireValue(opVal, opTy, node.span);
+        llvm::Value* bVal = castValueToType(opVal, opTy, makeBuiltinTypeInfo("bool"), node.span);
+        lastTypeInfo = makeBuiltinTypeInfo("bool");
+        lastValue = builder->CreateNot(bVal, "lnot");
+        lastValueIsPointer = false;
+        lastValueIsLValue = false;
+        lastValueIsMutable = false;
         return;
     }
 
     if (node.op == "~") {
-        if (!operand->getType()->isIntegerTy()) {
-            recordDiag(CodeGenDiag::makeUnsupportedOperator(
-                diagFilePath_,
-                node.op,
-                operandTypeName,
-                {},
-                nodeLine(&node),
-                nodeCol(&node),
-                diagSourceText_
-            ));
-            throw std::runtime_error("Bitwise '~' requires an integer operand");
+        TypeInfo opTy;
+        llvm::Value* opVal = generateExpression(node.operand.get(), &opTy, nullptr, nullptr, activeExpectedType);
+        opVal = requireValue(opVal, opTy, node.span);
+        if (!opVal->getType()->isIntegerTy()) {
+            reportErrorAt("C005", "Bitwise '~' requires an integer operand", node.span);
+            lastTypeInfo = makeBuiltinTypeInfo("i64");
+            lastValue = getDefaultZeroConstant(lastTypeInfo);
+            return;
         }
-        lastValue = builder->CreateNot(operand, "bitnottmp");
-        lastTypeName = operandTypeName;
-        lastIsString = false;
+        lastTypeInfo = opTy;
+        lastValue = builder->CreateNot(opVal, "bnot");
+        lastValueIsPointer = false;
+        lastValueIsLValue = false;
+        lastValueIsMutable = false;
         return;
     }
 
-    if (node.op == "-") {
-        if (operand->getType()->isFloatingPointTy()) {
-            lastValue = builder->CreateFNeg(operand, "fnegtmp");
-            lastTypeName = operandTypeName;
-            lastIsString = false;
-            return;
-        }
-        if (operand->getType()->isIntegerTy()) {
-            lastValue = builder->CreateNeg(operand, "negtmp");
-            lastTypeName = operandTypeName;
-            lastIsString = false;
-            return;
-        }
-        recordDiag(CodeGenDiag::makeUnsupportedOperator(
-            diagFilePath_,
-            node.op,
-            operandTypeName,
-            {},
-            nodeLine(&node),
-            nodeCol(&node),
-            diagSourceText_
-        ));
-        throw std::runtime_error("Unary '-' requires a numeric operand");
-    }
-
-    if (node.op == "+") {
-        if (operand->getType()->isFloatingPointTy() || operand->getType()->isIntegerTy()) {
-            lastValue = operand;
-            lastTypeName = operandTypeName;
-            lastIsString = false;
-            return;
-        }
-        recordDiag(CodeGenDiag::makeUnsupportedOperator(
-            diagFilePath_,
-            node.op,
-            operandTypeName,
-            {},
-            nodeLine(&node),
-            nodeCol(&node),
-            diagSourceText_
-        ));
-        throw std::runtime_error("Unary '+' requires a numeric operand");
-    }
-
-    recordDiag(CodeGenDiag::makeUnsupportedOperator(
-        diagFilePath_,
-        node.op,
-        operandTypeName,
-        {},
-        nodeLine(&node),
-        nodeCol(&node),
-        diagSourceText_
-    ));
-    throw std::runtime_error("Unknown unary operator: " + node.op);
+    reportErrorAt("C005", "Unsupported unary operator '" + node.op + "'", node.span);
+    lastTypeInfo = makeBuiltinTypeInfo("i64");
+    lastValue = getDefaultZeroConstant(lastTypeInfo);
 }
 
 void CodeGen::visit(CastASTNode& node) {
-    llvm::Value* val = generateExpression(node.expression.get());
-    const std::string targetName = resolveTypeName(node.targetType, "i64");
-    llvm::Type* targetTy = getTypeFromSpec(node.targetType, "i64", &node);
-    lastValue = castValueToType(val, targetName, targetTy, &node);
-    lastTypeName = targetName;
-    lastIsString = isStringTypeName(targetName);
+    if (!requireInsertBlock(node.span, "visit(CastASTNode)")) return;
+    TypeInfo dstTy = resolveTypeSpec(node.targetType, {}, node.span);
+    TypeInfo srcTy;
+    llvm::Value* srcVal = generateExpression(node.expression.get(), &srcTy, nullptr, nullptr, &dstTy);
+    srcVal = requireValue(srcVal, srcTy, node.span);
+    llvm::Value* casted = castValueToType(srcVal, srcTy, dstTy, node.span, true);
+    lastTypeInfo = dstTy;
+    lastValue = casted;
+    lastValueIsPointer = dstTy.isPointer() || dstTy.isStringType();
+    lastValueIsLValue = false;
+    lastValueIsMutable = false;
 }
 
 void CodeGen::visit(SizeOfASTNode& node) {
-    llvm::Type* targetTy = nullptr;
+    if (!requireInsertBlock(node.span, "visit(SizeOfASTNode)")) return;
+    llvm::Type* llvmTy = nullptr;
     if (node.isTypeTarget) {
-        targetTy = getTypeFromSpec(node.targetType, "i64", &node);
+        TypeInfo ty = resolveTypeSpec(node.targetType, {}, node.span);
+        if (!ty.isPointer() && !ty.isArray && (ty.kind == TypeInfo::Kind::Struct || ty.kind == TypeInfo::Kind::Union)) {
+            finalizeStructOrUnionBody(ty.name, node.span);
+        }
+        llvmTy = resolveLLVMType(ty);
     } else if (node.targetExpr) {
-        llvm::Value* v = generateExpression(node.targetExpr.get());
-        targetTy = v->getType();
+        TypeInfo exprTy = typeOfExprNoEmit(node.targetExpr.get());
+        if (!exprTy.isPointer() && !exprTy.isArray &&
+            (exprTy.kind == TypeInfo::Kind::Struct || exprTy.kind == TypeInfo::Kind::Union)) {
+            finalizeStructOrUnionBody(exprTy.name, node.span);
+        }
+        llvmTy = resolveLLVMType(exprTy);
     }
-    if (!targetTy) {
-        throw std::runtime_error("Invalid sizeof target");
+    if (!llvmTy || llvmTy->isVoidTy()) {
+        llvmTy = getInt8Type();
     }
-    const llvm::DataLayout dl(module.get());
-    const uint64_t sizeBytes = dl.getTypeAllocSize(targetTy);
-    lastValue = builder->getInt64(sizeBytes);
-    lastTypeName = "u64";
-    lastIsString = false;
+    uint64_t bytes = 0;
+    checkedByteSize(llvmTy, bytes, node.span);
+    lastTypeInfo = makeBuiltinTypeInfo("usize");
+    lastValue = llvm::ConstantInt::get(getIntPtrType(), bytes, false);
+    lastValueIsPointer = false;
+    lastValueIsLValue = false;
+    lastValueIsMutable = false;
 }
 
 void CodeGen::visit(BinaryASTNode& node) {
-    std::string leftTypeName;
-    std::string rightTypeName;
-    llvm::Value* leftVal = generateExpression(node.left.get(), &leftTypeName);
-    llvm::Value* rightVal = generateExpression(node.right.get(), &rightTypeName);
+    if (!requireInsertBlock(node.span, "visit(BinaryASTNode)")) return;
 
-    const bool isFloat = leftVal->getType()->isFloatingPointTy() ||
-                         rightVal->getType()->isFloatingPointTy();
+    if (node.op == "and" || node.op == "&&") {
+        TypeInfo lTy;
+        llvm::Value* lVal = generateExpression(node.left.get(), &lTy);
+        lVal = requireValue(lVal, lTy, node.left ? node.left->span : node.span);
+        llvm::Value* lBool = castValueToType(lVal, lTy, makeBuiltinTypeInfo("bool"), node.left ? node.left->span : node.span);
 
-    if (isFloat) {
-        if (leftVal->getType() != rightVal->getType()) {
-            llvm::Type* targetFP =
-                (leftVal->getType()->isDoubleTy() || rightVal->getType()->isDoubleTy())
-                    ? builder->getDoubleTy()
-                    : builder->getFloatTy();
-            const std::string targetFPName = targetFP->isDoubleTy() ? "f64" : "f32";
-            leftVal = castValueToType(leftVal, targetFPName, targetFP, node.left.get());
-            rightVal = castValueToType(rightVal, targetFPName, targetFP, node.right.get());
+        llvm::BasicBlock* lhsTrueBB = llvm::BasicBlock::Create(context, "land.rhs", currentFunction);
+        llvm::BasicBlock* mergeBB = llvm::BasicBlock::Create(context, "land.end", currentFunction);
+        llvm::BasicBlock* entryBB = builder->GetInsertBlock();
+        builder->CreateCondBr(lBool, lhsTrueBB, mergeBB);
+
+        builder->SetInsertPoint(lhsTrueBB);
+        TypeInfo rTy;
+        llvm::Value* rVal = generateExpression(node.right.get(), &rTy);
+        rVal = requireValue(rVal, rTy, node.right ? node.right->span : node.span);
+        llvm::Value* rBool = castValueToType(rVal, rTy, makeBuiltinTypeInfo("bool"), node.right ? node.right->span : node.span);
+        llvm::BasicBlock* rhsEndBB = builder->GetInsertBlock();
+        const bool rhsFallsThrough = rhsEndBB && !blockHasTerminator(rhsEndBB);
+        if (rhsFallsThrough) {
+            builder->CreateBr(mergeBB);
         }
 
-        lastIsString = false;
+        builder->SetInsertPoint(mergeBB);
+        llvm::PHINode* phi = builder->CreatePHI(getBoolType(), rhsFallsThrough ? 2 : 1, "land.val");
+        phi->addIncoming(llvm::ConstantInt::get(getBoolType(), 0, false), entryBB);
+        if (rhsFallsThrough) {
+            phi->addIncoming(rBool, rhsEndBB);
+        }
+
+        lastTypeInfo = makeBuiltinTypeInfo("bool");
+        lastValue = phi;
+        lastValueIsPointer = false;
+        lastValueIsLValue = false;
+        lastValueIsMutable = false;
+        return;
+    }
+
+    if (node.op == "or" || node.op == "||") {
+        TypeInfo lTy;
+        llvm::Value* lVal = generateExpression(node.left.get(), &lTy);
+        lVal = requireValue(lVal, lTy, node.left ? node.left->span : node.span);
+        llvm::Value* lBool = castValueToType(lVal, lTy, makeBuiltinTypeInfo("bool"), node.left ? node.left->span : node.span);
+
+        llvm::BasicBlock* lhsFalseBB = llvm::BasicBlock::Create(context, "lor.rhs", currentFunction);
+        llvm::BasicBlock* mergeBB = llvm::BasicBlock::Create(context, "lor.end", currentFunction);
+        llvm::BasicBlock* entryBB = builder->GetInsertBlock();
+        builder->CreateCondBr(lBool, mergeBB, lhsFalseBB);
+        builder->SetInsertPoint(lhsFalseBB);
+        TypeInfo rTy;
+        llvm::Value* rVal = generateExpression(node.right.get(), &rTy);
+        rVal = requireValue(rVal, rTy, node.right ? node.right->span : node.span);
+        llvm::Value* rBool = castValueToType(rVal, rTy, makeBuiltinTypeInfo("bool"), node.right ? node.right->span : node.span);
+        llvm::BasicBlock* rhsEndBB = builder->GetInsertBlock();
+        const bool rhsFallsThrough = rhsEndBB && !blockHasTerminator(rhsEndBB);
+        if (rhsFallsThrough) {
+            builder->CreateBr(mergeBB);
+        }
+
+        builder->SetInsertPoint(mergeBB);
+        llvm::PHINode* phi = builder->CreatePHI(getBoolType(), rhsFallsThrough ? 2 : 1, "lor.val");
+        phi->addIncoming(llvm::ConstantInt::get(getBoolType(), 1, false), entryBB);
+        if (rhsFallsThrough) {
+            phi->addIncoming(rBool, rhsEndBB);
+        }
+
+        lastTypeInfo = makeBuiltinTypeInfo("bool");
+        lastValue = phi;
+        lastValueIsPointer = false;
+        lastValueIsLValue = false;
+        lastValueIsMutable = false;
+        return;
+    }
+
+    TypeInfo lTy, rTy;
+    llvm::Value* lVal = nullptr;
+    llvm::Value* rVal = nullptr;
+    if (dynamic_cast<NumberASTNode*>(node.left.get())) {
+        rVal = generateExpression(node.right.get(), &rTy, nullptr, nullptr, activeExpectedType);
+        rVal = requireValue(rVal, rTy, node.right ? node.right->span : node.span);
+        lVal = generateExpression(node.left.get(), &lTy, nullptr, nullptr, &rTy);
+        lVal = requireValue(lVal, lTy, node.left ? node.left->span : node.span);
+    } else {
+        lVal = generateExpression(node.left.get(), &lTy, nullptr, nullptr, activeExpectedType);
+        lVal = requireValue(lVal, lTy, node.left ? node.left->span : node.span);
+        rVal = generateExpression(node.right.get(), &rTy, nullptr, nullptr, &lTy);
+        rVal = requireValue(rVal, rTy, node.right ? node.right->span : node.span);
+    }
+
+    if (lTy.isStringType() && rTy.isStringType()) {
         if (node.op == "+") {
-            lastValue = builder->CreateFAdd(leftVal, rightVal, "faddtmp");
-            lastTypeName = leftVal->getType()->isDoubleTy() ? "f64" : "f32";
+            llvm::Value* concatRes = emitStringConcat(lVal, rVal);
+            emitFreeIfTempString(lVal);
+            emitFreeIfTempString(rVal);
+            lastTypeInfo = makeBuiltinTypeInfo("string");
+            lastValue = concatRes;
+            lastValueIsPointer = true;
+            lastValueIsLValue = false;
+            lastValueIsMutable = false;
+            return;
+        }
+        if (node.op == "==" || node.op == "!=") {
+            llvm::Value* eqVal = emitStringEquals(lVal, rVal, node.op == "!=");
+            emitFreeIfTempString(lVal);
+            emitFreeIfTempString(rVal);
+            lastTypeInfo = makeBuiltinTypeInfo("bool");
+            lastValue = eqVal;
+            lastValueIsPointer = false;
+            lastValueIsLValue = false;
+            lastValueIsMutable = false;
+            return;
+        }
+        if (node.op == "<" || node.op == "<=" || node.op == ">" || node.op == ">=") {
+            llvm::Value* cmpVal = emitStringCompare(lVal, rVal, node.op);
+            emitFreeIfTempString(lVal);
+            emitFreeIfTempString(rVal);
+            lastTypeInfo = makeBuiltinTypeInfo("bool");
+            lastValue = cmpVal;
+            lastValueIsPointer = false;
+            lastValueIsLValue = false;
+            lastValueIsMutable = false;
+            return;
+        }
+    }
+
+    if (lTy.isPointer() && rTy.isIntegerLike() && rTy.kind != TypeInfo::Kind::Bool) {
+        llvm::Value* idx = castValueToType(rVal, rTy, makeBuiltinTypeInfo("isize"), node.span, true);
+        TypeInfo elemTy = lTy.derefOnce();
+        llvm::Type* llvmElemTy = resolveLLVMType(elemTy);
+        if (!llvmElemTy || llvmElemTy->isVoidTy()) llvmElemTy = getInt8Type();
+        if (node.op == "+") {
+            lastTypeInfo = lTy;
+            lastValue = builder->CreateGEP(llvmElemTy, lVal, {idx}, "ptr.add");
+            lastValueIsPointer = true;
+            lastValueIsLValue = false;
+            lastValueIsMutable = false;
             return;
         }
         if (node.op == "-") {
-            lastValue = builder->CreateFSub(leftVal, rightVal, "fsubtmp");
-            lastTypeName = leftVal->getType()->isDoubleTy() ? "f64" : "f32";
+            llvm::Value* negIdx = emitSubOverflowCheck(llvm::Constant::getNullValue(idx->getType()), idx, true, node.span);
+            lastTypeInfo = lTy;
+            lastValue = builder->CreateGEP(llvmElemTy, lVal, {negIdx}, "ptr.sub");
+            lastValueIsPointer = true;
+            lastValueIsLValue = false;
+            lastValueIsMutable = false;
             return;
         }
-        if (node.op == "*") {
-            lastValue = builder->CreateFMul(leftVal, rightVal, "fmultmp");
-            lastTypeName = leftVal->getType()->isDoubleTy() ? "f64" : "f32";
-            return;
-        }
-        if (node.op == "/") {
-            if (isZeroConstantValue(rightVal)) {
-                recordDiag(CodeGenDiag::makeDivideByZero(
-                    diagFilePath_,
-                    node.op,
-                    {},
-                    nodeLine(&node),
-                    nodeCol(&node),
-                    diagSourceText_
-                ));
+    }
+
+    if (lTy.isPointer() && rTy.isPointer() && node.op == "-") {
+        llvm::Value* lInt = builder->CreatePtrToInt(lVal, getIntPtrType(), "pdiff.l");
+        llvm::Value* rInt = builder->CreatePtrToInt(rVal, getIntPtrType(), "pdiff.r");
+        TypeInfo elemTy = lTy.derefOnce();
+        llvm::Type* llvmElemTy = resolveLLVMType(elemTy);
+        if (!llvmElemTy || llvmElemTy->isVoidTy()) llvmElemTy = getInt8Type();
+        uint64_t elemBytes = 1;
+        checkedByteSize(llvmElemTy, elemBytes, node.span);
+        if (elemBytes == 0) elemBytes = 1;
+        llvm::Value* byteDiff = builder->CreateSub(lInt, rInt, "pdiff.bytes");
+        lastTypeInfo = makeBuiltinTypeInfo("isize");
+        lastValue = builder->CreateSDiv(byteDiff, llvm::ConstantInt::get(getIntPtrType(), elemBytes, false), "pdiff.elems");
+        lastValueIsPointer = false;
+        lastValueIsLValue = false;
+        lastValueIsMutable = false;
+        return;
+    }
+
+    TypeInfo commonTy = lTy;
+    if (lVal->getType() != rVal->getType()) {
+        if (lVal->getType()->isFloatingPointTy() || rVal->getType()->isFloatingPointTy()) {
+            const bool useF64 = (lVal->getType()->isDoubleTy() || rVal->getType()->isDoubleTy());
+            commonTy = makeBuiltinTypeInfo(useF64 ? "f64" : "f32");
+            lVal = castValueToType(lVal, lTy, commonTy, node.span, true);
+            rVal = castValueToType(rVal, rTy, commonTy, node.span, true);
+        } else if (lVal->getType()->isPointerTy() || rVal->getType()->isPointerTy()) {
+            if (lVal->getType()->isPointerTy() && rVal->getType()->isPointerTy()) {
+                commonTy = lTy;
+                rVal = castValueToType(rVal, rTy, lTy, node.span, true);
+            } else {
+                reportErrorAt("C005", "Cannot mix pointer and non-pointer operands in '" + node.op + "'", node.span);
             }
-            lastValue = builder->CreateFDiv(leftVal, rightVal, "fdivtmp");
-            lastTypeName = leftVal->getType()->isDoubleTy() ? "f64" : "f32";
-            return;
-        }
-        if (node.op == ">") {
-            lastValue = builder->CreateFCmpOGT(leftVal, rightVal, "fcmptmp");
-            lastTypeName = "bool";
-            return;
-        }
-        if (node.op == "<") {
-            lastValue = builder->CreateFCmpOLT(leftVal, rightVal, "fcmptmp");
-            lastTypeName = "bool";
-            return;
-        }
-        if (node.op == ">=") {
-            lastValue = builder->CreateFCmpOGE(leftVal, rightVal, "fcmptmp");
-            lastTypeName = "bool";
-            return;
-        }
-        if (node.op == "<=") {
-            lastValue = builder->CreateFCmpOLE(leftVal, rightVal, "fcmptmp");
-            lastTypeName = "bool";
-            return;
-        }
-        if (node.op == "==") {
-            lastValue = builder->CreateFCmpOEQ(leftVal, rightVal, "fcmptmp");
-            lastTypeName = "bool";
-            return;
-        }
-        if (node.op == "!=") {
-            lastValue = builder->CreateFCmpONE(leftVal, rightVal, "fcmptmp");
-            lastTypeName = "bool";
-            return;
-        }
-
-        recordDiag(CodeGenDiag::makeUnsupportedOperator(
-            diagFilePath_,
-            node.op,
-            leftTypeName,
-            {},
-            nodeLine(&node),
-            nodeCol(&node),
-            diagSourceText_
-        ));
-        throw std::runtime_error(
-            "Unsupported operator for floating-point values: " + node.op
-        );
-    }
-
-    lastIsString = false;
-    if (node.op == "and") {
-        if (!leftVal->getType()->isIntegerTy(1) || !rightVal->getType()->isIntegerTy(1)) {
-            recordDiag(CodeGenDiag::makeUnsupportedOperator(
-                diagFilePath_,
-                node.op,
-                leftTypeName,
-                {},
-                nodeLine(&node),
-                nodeCol(&node),
-                diagSourceText_
-            ));
-            throw std::runtime_error(
-                "'and' requires comparison or logical expressions"
-            );
-        }
-        lastValue = builder->CreateAnd(leftVal, rightVal, "andtmp");
-        lastTypeName = "bool";
-        return;
-    }
-
-    if (node.op == "or") {
-        if (!leftVal->getType()->isIntegerTy(1) || !rightVal->getType()->isIntegerTy(1)) {
-            recordDiag(CodeGenDiag::makeUnsupportedOperator(
-                diagFilePath_,
-                node.op,
-                leftTypeName,
-                {},
-                nodeLine(&node),
-                nodeCol(&node),
-                diagSourceText_
-            ));
-            throw std::runtime_error(
-                "'or' requires comparison or logical expressions"
-            );
-        }
-        lastValue = builder->CreateOr(leftVal, rightVal, "ortmp");
-        lastTypeName = "bool";
-        return;
-    }
-
-    if (node.op == "<<" || node.op == ">>") {
-        if (!leftVal->getType()->isIntegerTy() || !rightVal->getType()->isIntegerTy()) {
-            recordDiag(CodeGenDiag::makeUnsupportedOperator(
-                diagFilePath_,
-                node.op,
-                leftTypeName,
-                {},
-                nodeLine(&node),
-                nodeCol(&node),
-                diagSourceText_
-            ));
-            throw std::runtime_error("Shift operators require integer operands");
-        }
-
-        llvm::Value* shiftAmount = builder->CreateZExtOrTrunc(
-            rightVal,
-            leftVal->getType(),
-            "shiftamount"
-        );
-
-        if (node.op == "<<") {
-            lastValue = builder->CreateShl(leftVal, shiftAmount, "shltmp");
-            lastTypeName = leftTypeName;
-            return;
-        }
-
-        if (isUnsignedIntTypeName(leftTypeName)) {
-            lastValue = builder->CreateLShr(leftVal, shiftAmount, "lshrtmp");
-            lastTypeName = leftTypeName;
-            return;
-        }
-        lastValue = builder->CreateAShr(leftVal, shiftAmount, "ashrtmp");
-        lastTypeName = leftTypeName;
-        return;
-    }
-
-    std::string promotedTypeName = leftTypeName;
-    if (leftVal->getType() != rightVal->getType()) {
-        const unsigned leftBits = leftVal->getType()->getIntegerBitWidth();
-        const unsigned rightBits = rightVal->getType()->getIntegerBitWidth();
-        if (leftBits >= rightBits) {
-            promotedTypeName = leftTypeName;
-            rightVal = castValueToType(rightVal, leftTypeName, leftVal->getType(), node.right.get());
-        } else {
-            promotedTypeName = rightTypeName;
-            leftVal = castValueToType(leftVal, rightTypeName, rightVal->getType(), node.left.get());
-        }
-    } else if (isUnsignedIntTypeName(leftTypeName) != isUnsignedIntTypeName(rightTypeName)) {
-        promotedTypeName = isUnsignedIntTypeName(leftTypeName) ? leftTypeName : rightTypeName;
-    }
-
-    const bool isUnsigned = isUnsignedIntTypeName(promotedTypeName);
-
-    if (node.op == "+") {
-        lastValue = builder->CreateAdd(leftVal, rightVal, "addtmp");
-        lastTypeName = promotedTypeName;
-        return;
-    }
-    if (node.op == "-") {
-        lastValue = builder->CreateSub(leftVal, rightVal, "subtmp");
-        lastTypeName = promotedTypeName;
-        return;
-    }
-    if (node.op == "*") {
-        lastValue = builder->CreateMul(leftVal, rightVal, "multmp");
-        lastTypeName = promotedTypeName;
-        return;
-    }
-    if (node.op == "/") {
-        if (isZeroConstantValue(rightVal)) {
-            recordDiag(CodeGenDiag::makeDivideByZero(
-                diagFilePath_,
-                node.op,
-                {},
-                nodeLine(&node),
-                nodeCol(&node),
-                diagSourceText_
-            ));
-        }
-        lastValue = isUnsigned
-            ? builder->CreateUDiv(leftVal, rightVal, "udivtmp")
-            : builder->CreateSDiv(leftVal, rightVal, "sdivtmp");
-        lastTypeName = promotedTypeName;
-        return;
-    }
-    if (node.op == "%") {
-        if (isZeroConstantValue(rightVal)) {
-            recordDiag(CodeGenDiag::makeDivideByZero(
-                diagFilePath_,
-                node.op,
-                {},
-                nodeLine(&node),
-                nodeCol(&node),
-                diagSourceText_
-            ));
-        }
-        lastValue = isUnsigned
-            ? builder->CreateURem(leftVal, rightVal, "uremtmp")
-            : builder->CreateSRem(leftVal, rightVal, "sremtmp");
-        lastTypeName = promotedTypeName;
-        return;
-    }
-    if (node.op == ">") {
-        lastValue = isUnsigned
-            ? builder->CreateICmpUGT(leftVal, rightVal, "cmptmp")
-            : builder->CreateICmpSGT(leftVal, rightVal, "cmptmp");
-        lastTypeName = "bool";
-        return;
-    }
-    if (node.op == "<") {
-        lastValue = isUnsigned
-            ? builder->CreateICmpULT(leftVal, rightVal, "cmptmp")
-            : builder->CreateICmpSLT(leftVal, rightVal, "cmptmp");
-        lastTypeName = "bool";
-        return;
-    }
-    if (node.op == ">=") {
-        lastValue = isUnsigned
-            ? builder->CreateICmpUGE(leftVal, rightVal, "cmptmp")
-            : builder->CreateICmpSGE(leftVal, rightVal, "cmptmp");
-        lastTypeName = "bool";
-        return;
-    }
-    if (node.op == "<=") {
-        lastValue = isUnsigned
-            ? builder->CreateICmpULE(leftVal, rightVal, "cmptmp")
-            : builder->CreateICmpSLE(leftVal, rightVal, "cmptmp");
-        lastTypeName = "bool";
-        return;
-    }
-    if (node.op == "==") {
-        lastValue = builder->CreateICmpEQ(leftVal, rightVal, "cmptmp");
-        lastTypeName = "bool";
-        return;
-    }
-    if (node.op == "!=") {
-        lastValue = builder->CreateICmpNE(leftVal, rightVal, "cmptmp");
-        lastTypeName = "bool";
-        return;
-    }
-    if (node.op == "&") {
-        lastValue = builder->CreateAnd(leftVal, rightVal, "bitandtmp");
-        lastTypeName = promotedTypeName;
-        return;
-    }
-    if (node.op == "|") {
-        lastValue = builder->CreateOr(leftVal, rightVal, "bitortmp");
-        lastTypeName = promotedTypeName;
-        return;
-    }
-    if (node.op == "^") {
-        lastValue = builder->CreateXor(leftVal, rightVal, "bitxortmp");
-        lastTypeName = promotedTypeName;
-        return;
-    }
-
-    recordDiag(CodeGenDiag::makeUnsupportedOperator(
-        diagFilePath_,
-        node.op,
-        promotedTypeName,
-        {},
-        nodeLine(&node),
-        nodeCol(&node),
-        diagSourceText_
-    ));
-    throw std::runtime_error("Unknown binary operator: " + node.op);
-}
-void CodeGen::visit(PrintASTNode& node) {
-    ASTNode* expression = node.expression.get();
-    std::string exprTypeName;
-    bool exprIsString = false;
-    llvm::Value* value = generateExpression(expression, &exprTypeName, &exprIsString);
-
-    if (dynamic_cast<StringASTNode*>(expression) ||
-        exprIsString ||
-        isStringTypeName(exprTypeName)) {
-        llvm::Function* fn = builder->GetInsertBlock()->getParent();
-        llvm::Value* isNull = builder->CreateIsNull(value, "str.isnull");
-        llvm::BasicBlock* nullStrBlock = llvm::BasicBlock::Create(*context, "str.null", fn);
-        llvm::BasicBlock* nonNullStrBlock = llvm::BasicBlock::Create(*context, "str.nonnull", fn);
-        llvm::BasicBlock* afterStrBlock = llvm::BasicBlock::Create(*context, "str.after", fn);
-
-        builder->CreateCondBr(isNull, nullStrBlock, nonNullStrBlock);
-
-        builder->SetInsertPoint(nullStrBlock);
-        builder->CreateCall(printfFunction, {stringFormat, nullString});
-        builder->CreateBr(afterStrBlock);
-
-        builder->SetInsertPoint(nonNullStrBlock);
-        builder->CreateCall(printfFunction, {stringFormat, value});
-        builder->CreateBr(afterStrBlock);
-
-        builder->SetInsertPoint(afterStrBlock);
-    } else if (value->getType()->isPointerTy()) {
-        builder->CreateCall(printfFunction, {ptrFormat, value});
-    } else if (value->getType()->isIntegerTy(1)) {
-        llvm::Value* selectedString = builder->CreateSelect(
-            value,
-            trueString,
-            falseString,
-            "boolString"
-        );
-        builder->CreateCall(printfFunction, {stringFormat, selectedString});
-    } else if (value->getType()->isFloatingPointTy()) {
-        llvm::Value* doubleVal = value->getType()->isDoubleTy()
-            ? value
-            : builder->CreateFPExt(value, builder->getDoubleTy(), "fpexttmp");
-        builder->CreateCall(printfFunction, {floatFormat, doubleVal});
-    } else if (value->getType()->isIntegerTy()) {
-        bool isUnsigned = isUnsignedIntTypeName(exprTypeName);
-        if (!isUnsigned) {
-            if (auto* varExpr = dynamic_cast<VariableASTNode*>(expression)) {
-                const VariableInfo* info = findVariable(varExpr->name);
-                if (info && !info->typeName.empty()) {
-                    isUnsigned = isUnsignedIntTypeName(info->typeName);
-                }
-            } else if (auto* callExpr = dynamic_cast<FunctionCallASTNode*>(expression)) {
-                const auto it = functionTable.find(callExpr->name);
-                if (it != functionTable.end() && !it->second.returnTypeName.empty()) {
-                    isUnsigned = isUnsignedIntTypeName(it->second.returnTypeName);
-                }
+        } else if (lVal->getType()->isIntegerTy() && rVal->getType()->isIntegerTy()) {
+            const unsigned lw = lVal->getType()->getIntegerBitWidth();
+            const unsigned rw = rVal->getType()->getIntegerBitWidth();
+            if (lw >= rw) {
+                commonTy = lTy;
+                rVal = castValueToType(rVal, rTy, lTy, node.span, true);
+            } else {
+                commonTy = rTy;
+                lVal = castValueToType(lVal, lTy, rTy, node.span, true);
             }
         }
+    }
 
-        const unsigned bits = value->getType()->getIntegerBitWidth();
-        if (bits > 32) {
-            llvm::Value* ext64 = isUnsigned
-                ? builder->CreateZExtOrTrunc(value, builder->getInt64Ty(), "u64ext")
-                : builder->CreateSExtOrTrunc(value, builder->getInt64Ty(), "i64ext");
-            builder->CreateCall(printfFunction, {isUnsigned ? u64Format : i64Format, ext64});
-        } else if (isUnsigned) {
-            llvm::Value* ext32 = builder->CreateZExtOrTrunc(value, builder->getInt32Ty(), "u32ext");
-            builder->CreateCall(printfFunction, {uintFormat, ext32});
+    llvm::Type* ty = lVal->getType();
+    if (node.op == "==" || node.op == "!=" || node.op == "<" || node.op == "<=" || node.op == ">" || node.op == ">=") {
+        const bool lAgg = (!lTy.isPointer() && (lTy.isArray || lTy.kind == TypeInfo::Kind::Struct || lTy.kind == TypeInfo::Kind::Union));
+        const bool rAgg = (!rTy.isPointer() && (rTy.isArray || rTy.kind == TypeInfo::Kind::Struct || rTy.kind == TypeInfo::Kind::Union));
+        if (lAgg || rAgg) {
+            reportErrorAt("C012", "Cannot compare non-primitive types '" + lTy.toString() + "' and '" + rTy.toString() + "' with '" + node.op + "'", node.span);
+            lastTypeInfo = makeBuiltinTypeInfo("bool");
+            lastValue = llvm::ConstantInt::get(getBoolType(), 0, false);
+            lastValueIsPointer = false;
+            lastValueIsLValue = false;
+            lastValueIsMutable = false;
+            return;
+        }
+        if (lTy.kind == TypeInfo::Kind::SignedInt && rTy.kind == TypeInfo::Kind::UnsignedInt ||
+            lTy.kind == TypeInfo::Kind::UnsignedInt && rTy.kind == TypeInfo::Kind::SignedInt) {
+            reportWarningAt("W005", "Mixed signed and unsigned comparison between '" + lTy.toString() + "' and '" + rTy.toString() + "'", node.span);
+            llvm::Type* i128Ty = llvm::Type::getInt128Ty(context);
+            llvm::Value* l128 = (lTy.kind == TypeInfo::Kind::SignedInt)
+                ? builder->CreateSExt(lVal, i128Ty, "cmp.sext.l")
+                : builder->CreateZExt(lVal, i128Ty, "cmp.zext.l");
+            llvm::Value* r128 = (rTy.kind == TypeInfo::Kind::SignedInt)
+                ? builder->CreateSExt(rVal, i128Ty, "cmp.sext.r")
+                : builder->CreateZExt(rVal, i128Ty, "cmp.zext.r");
+            lastTypeInfo = makeBuiltinTypeInfo("bool");
+            if (node.op == "==") lastValue = builder->CreateICmpEQ(l128, r128, "mix.eq");
+            else if (node.op == "!=") lastValue = builder->CreateICmpNE(l128, r128, "mix.ne");
+            else if (node.op == "<") lastValue = builder->CreateICmpSLT(l128, r128, "mix.slt");
+            else if (node.op == "<=") lastValue = builder->CreateICmpSLE(l128, r128, "mix.sle");
+            else if (node.op == ">") lastValue = builder->CreateICmpSGT(l128, r128, "mix.sgt");
+            else lastValue = builder->CreateICmpSGE(l128, r128, "mix.sge");
+            lastValueIsPointer = false;
+            lastValueIsLValue = false;
+            lastValueIsMutable = false;
+            return;
+        }
+        lastTypeInfo = makeBuiltinTypeInfo("bool");
+        if (ty->isFloatingPointTy()) {
+            if (node.op == "==") lastValue = builder->CreateFCmpOEQ(lVal, rVal, "feq");
+            else if (node.op == "!=") lastValue = builder->CreateFCmpONE(lVal, rVal, "fne");
+            else if (node.op == "<") lastValue = builder->CreateFCmpOLT(lVal, rVal, "flt");
+            else if (node.op == "<=") lastValue = builder->CreateFCmpOLE(lVal, rVal, "fle");
+            else if (node.op == ">") lastValue = builder->CreateFCmpOGT(lVal, rVal, "fgt");
+            else lastValue = builder->CreateFCmpOGE(lVal, rVal, "fge");
+        } else if (ty->isPointerTy()) {
+            if (node.op == "==") lastValue = builder->CreateICmpEQ(lVal, rVal, "peq");
+            else if (node.op == "!=") lastValue = builder->CreateICmpNE(lVal, rVal, "pne");
+            else {
+                llvm::Value* li = builder->CreatePtrToInt(lVal, getIntPtrType(), "pi.l");
+                llvm::Value* ri = builder->CreatePtrToInt(rVal, getIntPtrType(), "pi.r");
+                if (node.op == "<") lastValue = builder->CreateICmpULT(li, ri, "plt");
+                else if (node.op == "<=") lastValue = builder->CreateICmpULE(li, ri, "ple");
+                else if (node.op == ">") lastValue = builder->CreateICmpUGT(li, ri, "pgt");
+                else lastValue = builder->CreateICmpUGE(li, ri, "pge");
+            }
         } else {
-            llvm::Value* ext32 = builder->CreateSExtOrTrunc(value, builder->getInt32Ty(), "i32ext");
-            builder->CreateCall(printfFunction, {intFormat, ext32});
+            const bool isSigned = isSignedIntType(commonTy);
+            if (node.op == "==") lastValue = builder->CreateICmpEQ(lVal, rVal, "eq");
+            else if (node.op == "!=") lastValue = builder->CreateICmpNE(lVal, rVal, "ne");
+            else if (node.op == "<") lastValue = isSigned ? builder->CreateICmpSLT(lVal, rVal, "slt") : builder->CreateICmpULT(lVal, rVal, "ult");
+            else if (node.op == "<=") lastValue = isSigned ? builder->CreateICmpSLE(lVal, rVal, "sle") : builder->CreateICmpULE(lVal, rVal, "ule");
+            else if (node.op == ">") lastValue = isSigned ? builder->CreateICmpSGT(lVal, rVal, "sgt") : builder->CreateICmpUGT(lVal, rVal, "ugt");
+            else lastValue = isSigned ? builder->CreateICmpSGE(lVal, rVal, "sge") : builder->CreateICmpUGE(lVal, rVal, "uge");
+        }
+        lastValueIsPointer = false;
+        lastValueIsLValue = false;
+        lastValueIsMutable = false;
+        return;
+    }
+
+    lastTypeInfo = commonTy;
+    if (ty->isFloatingPointTy()) {
+        if (node.op == "+") lastValue = builder->CreateFAdd(lVal, rVal, "fadd");
+        else if (node.op == "-") lastValue = builder->CreateFSub(lVal, rVal, "fsub");
+        else if (node.op == "*") lastValue = builder->CreateFMul(lVal, rVal, "fmul");
+        else if (node.op == "/") {
+            llvm::Value* isZero = builder->CreateFCmpOEQ(rVal, llvm::Constant::getNullValue(ty), "fdiv.zero");
+            llvm::BasicBlock* failBB = llvm::BasicBlock::Create(context, "fdiv.fail", currentFunction);
+            llvm::BasicBlock* okBB = llvm::BasicBlock::Create(context, "fdiv.ok", currentFunction);
+            builder->CreateCondBr(isZero, failBB, okBB);
+            builder->SetInsertPoint(failBB);
+            emitRuntimePanicTrap("floating-point division by zero", "fdiv");
+            builder->SetInsertPoint(okBB);
+            lastValue = builder->CreateFDiv(lVal, rVal, "fdiv");
+        } else {
+            reportErrorAt("C005", "Unsupported floating-point operator '" + node.op + "'", node.span);
+            lastValue = getDefaultZeroConstant(lastTypeInfo);
+        }
+    } else if (ty->isIntegerTy()) {
+        const bool isSigned = isSignedIntType(commonTy);
+        if (node.op == "+") lastValue = emitAddOverflowCheck(lVal, rVal, isSigned, node.span);
+        else if (node.op == "-") lastValue = emitSubOverflowCheck(lVal, rVal, isSigned, node.span);
+        else if (node.op == "*") lastValue = emitMulOverflowCheck(lVal, rVal, isSigned, node.span);
+        else if (node.op == "/") {
+            emitDivRemSafetyChecks("/", lVal, rVal, isSigned, node.span);
+            lastValue = isSigned ? builder->CreateSDiv(lVal, rVal, "sdiv") : builder->CreateUDiv(lVal, rVal, "udiv");
+        } else if (node.op == "%") {
+            emitDivRemSafetyChecks("%", lVal, rVal, isSigned, node.span);
+            lastValue = isSigned ? builder->CreateSRem(lVal, rVal, "srem") : builder->CreateURem(lVal, rVal, "urem");
+        } else if (node.op == "&") lastValue = builder->CreateAnd(lVal, rVal, "band");
+        else if (node.op == "|") lastValue = builder->CreateOr(lVal, rVal, "bor");
+        else if (node.op == "^") lastValue = builder->CreateXor(lVal, rVal, "bxor");
+        else if (node.op == "<<") {
+            llvm::Value* shAmt = maskShiftAmount(rVal, ty);
+            lastValue = builder->CreateShl(lVal, shAmt, "shl");
+        } else if (node.op == ">>") {
+            llvm::Value* shAmt = maskShiftAmount(rVal, ty);
+            lastValue = isSigned ? builder->CreateAShr(lVal, shAmt, "ashr") : builder->CreateLShr(lVal, shAmt, "lshr");
+        } else {
+            reportErrorAt("C005", "Unsupported integer operator '" + node.op + "'", node.span);
+            lastValue = getDefaultZeroConstant(lastTypeInfo);
         }
     } else {
-        throw std::runtime_error("Unsupported type in print statement: " + exprTypeName);
+        reportErrorAt("C005", "Unsupported binary operator '" + node.op + "'", node.span);
+        lastValue = getDefaultZeroConstant(lastTypeInfo);
     }
+
+    lastValueIsPointer = lastTypeInfo.isPointer() || lastTypeInfo.isStringType();
+    lastValueIsLValue = false;
+    lastValueIsMutable = false;
+}
+
+void CodeGen::visit(PrintASTNode& node) {
+    if (!requireInsertBlock(node.span, "visit(PrintASTNode)")) return;
+    if (node.expression) {
+        TypeInfo exprTy;
+        llvm::Value* raw = generateExpression(node.expression.get(), &exprTy);
+        if (!raw) {
+            reportErrorAt("C005", "Cannot print expression with void or missing value",
+                          node.expression ? node.expression->span : node.span);
+            lastTypeInfo = makeBuiltinTypeInfo("void");
+            lastValue = nullptr;
+            lastValueIsPointer = false;
+            lastValueIsLValue = false;
+            lastValueIsMutable = false;
+            return;
+        }
+        emitPrintValue(raw, exprTy);
+        emitFreeIfTempString(raw);
+    } else {
+        llvm::FunctionCallee printfFn = getPrintfCallee();
+        llvm::GlobalVariable* fmtGV = getOrCreateFormatString("fmt.newline", "\n");
+        llvm::Value* fmtPtr = builder->CreateConstGEP2_64(fmtGV->getValueType(), fmtGV, 0, 0);
+        builder->CreateCall(printfFn, {fmtPtr});
+    }
+    lastTypeInfo = makeBuiltinTypeInfo("void");
+    lastValue = nullptr;
+    lastValueIsPointer = false;
+    lastValueIsLValue = false;
+    lastValueIsMutable = false;
 }
 
 void CodeGen::visit(AssignmentASTNode& node) {
-    std::string rhsTypeName;
-    bool rhsIsString = false;
-    llvm::Value* rhsVal = generateExpression(node.value.get(), &rhsTypeName, &rhsIsString);
+    if (!requireInsertBlock(node.span, "visit(AssignmentASTNode)")) return;
+    const Span targetSpan = node.target ? node.target->span : node.span;
+    const bool isCompound = !node.op.empty() && node.op != "=";
 
-    std::string targetTypeName;
-    bool targetIsString = false;
-    llvm::Value* targetPtr = nullptr;
-    llvm::Type* targetElemType = nullptr;
+    if (auto* varNode = dynamic_cast<VariableASTNode*>(node.target.get())) {
+        VarBinding* b = lookupVariable(varNode->name);
+        if (!b || !b->pointer) {
+            reportErrorAt("C001", "Undefined variable '" + varNode->name + "' in assignment", targetSpan);
+            return;
+        }
+        if (!b->isMutable || b->isConst) {
+            reportErrorAt("C002", "Cannot assign to immutable variable '" + varNode->name + "'", targetSpan);
+            return;
+        }
+        TypeInfo rhsTy;
+        llvm::Value* rhsVal = generateExpression(node.value.get(), &rhsTy, nullptr, nullptr, &b->typeInfo);
+        rhsVal = requireValue(rhsVal, rhsTy, node.value ? node.value->span : node.span);
 
-    if (node.target) {
-        if (auto* varTarget = dynamic_cast<VariableASTNode*>(node.target.get())) {
-            VariableInfo* info = findVariable(varTarget->name);
-            if (!info || !info->allocation) {
-                recordDiag(CodeGenDiag::makeUndefinedVariable(
-                    diagFilePath_,
-                    varTarget->name,
-                    collectVisibleVariableNames(),
-                    nodeLine(varTarget),
-                    nodeCol(varTarget),
-                    diagSourceText_
-                ));
-                throw std::runtime_error("Assignment to undeclared variable: " + varTarget->name);
+        if (isCompound) {
+            if (b->typeInfo.isArray && b->typeInfo.pointerDepth == 0) {
+                reportErrorAt("C005", "Compound assignment is not supported on array variable '" + varNode->name + "'", node.span);
+                return;
             }
-            if (info->isConst) {
-                recordDiag(CodeGenDiag::makeAssignToConst(
-                    diagFilePath_,
-                    varTarget->name,
-                    nodeLine(varTarget),
-                    nodeCol(varTarget),
-                    diagSourceText_
-                ));
-                throw std::runtime_error("Cannot assign to constant variable: " + varTarget->name);
+            llvm::Type* lhsLLVMTy = resolveLLVMType(b->typeInfo);
+            if (!lhsLLVMTy || lhsLLVMTy->isVoidTy()) {
+                reportErrorAt("C005", "Invalid target type in compound assignment", targetSpan);
+                return;
             }
-        } else if (auto* fieldTarget = dynamic_cast<FieldAccessASTNode*>(node.target.get())) {
-            if (auto* objVar = dynamic_cast<VariableASTNode*>(fieldTarget->object.get())) {
-                VariableInfo* info = findVariable(objVar->name);
-                if (info && info->isConst) {
-                    recordDiag(CodeGenDiag::makeAssignToConst(
-                        diagFilePath_,
-                        objVar->name,
-                        nodeLine(objVar),
-                        nodeCol(objVar),
-                        diagSourceText_
-                    ));
-                    throw std::runtime_error("Cannot assign to field of constant variable: " + objVar->name);
-                }
+            llvm::Value* curVal = builder->CreateLoad(lhsLLVMTy, b->pointer, varNode->name + ".cur");
+            llvm::Value* res = emitCompoundAssignmentOp(node.op, curVal, b->typeInfo, rhsVal, rhsTy, node.span);
+            consumeTempString(res);
+            builder->CreateStore(res, b->pointer);
+            lastTypeInfo = b->typeInfo;
+            lastValue = res;
+            lastValueIsPointer = b->typeInfo.isPointer() || b->typeInfo.isStringType();
+            lastValueIsLValue = false;
+            lastValueIsMutable = false;
+            return;
+        }
+
+        if (b->typeInfo.isArray && b->typeInfo.pointerDepth == 0) {
+            emitArrayCopy(b->pointer, rhsVal, b->typeInfo, &rhsTy, node.span);
+            lastTypeInfo = b->typeInfo;
+            lastValue = rhsVal;
+            return;
+        }
+
+        if (b->typeInfo.isPointer() && dynamic_cast<StringASTNode*>(node.value.get())) {
+            reportErrorAt("C002", "Cannot assign string literal to pointer '" + varNode->name + "'", node.span);
+        }
+        if (b->typeInfo.isPointer()) {
+            if (canEscapedLocalPointer(rhsVal, rhsTy)) {
+                reportWarningAt("W006", "Assigning address of local variable to pointer '" + varNode->name + "'", node.span);
+                localPointerHolders.insert(b->pointer->stripPointerCasts());
+            } else {
+                localPointerHolders.erase(b->pointer->stripPointerCasts());
             }
         }
 
-        targetPtr = getAddressOfExpression(node.target.get(), &targetTypeName, nullptr, &targetIsString);
-        targetElemType = getTypeFromName(targetTypeName, node.target.get());
-    } else {
-        VariableInfo* info = findVariable(node.name);
-        if (!info || !info->allocation) {
-            recordDiag(CodeGenDiag::makeUndefinedVariable(
-                diagFilePath_,
-                node.name,
-                collectVisibleVariableNames(),
-                nodeLine(&node),
-                nodeCol(&node),
-                diagSourceText_
-            ));
-            throw std::runtime_error("Assignment to undeclared variable: " + node.name);
-        }
-        if (info->isConst) {
-            recordDiag(CodeGenDiag::makeAssignToConst(
-                diagFilePath_,
-                node.name,
-                nodeLine(&node),
-                nodeCol(&node),
-                diagSourceText_
-            ));
-            throw std::runtime_error("Cannot assign to constant variable: " + node.name);
-        }
-        targetPtr = info->allocation;
-        targetTypeName = info->typeName;
-        targetIsString = info->isString;
-        targetElemType = info->allocation->getAllocatedType();
-    }
-
-    llvm::Value* convertedRhs = !targetTypeName.empty()
-        ? castValueToType(rhsVal, targetTypeName, targetElemType, node.value.get())
-        : rhsVal;
-
-    if (node.op == "=") {
-        builder->CreateStore(convertedRhs, targetPtr);
-        lastValue = convertedRhs;
-        lastTypeName = targetTypeName;
-        lastIsString = targetIsString;
+        consumeTempString(rhsVal);
+        llvm::Value* coerced = castValueToType(rhsVal, rhsTy, b->typeInfo, node.span);
+        consumeTempString(coerced);
+        builder->CreateStore(coerced, b->pointer);
+        lastTypeInfo = b->typeInfo;
+        lastValue = coerced;
+        lastValueIsPointer = b->typeInfo.isPointer() || b->typeInfo.isStringType();
+        lastValueIsLValue = false;
+        lastValueIsMutable = false;
         return;
     }
 
-    llvm::Value* curVal = builder->CreateLoad(targetElemType, targetPtr, "compound.cur");
-    llvm::Value* updated = nullptr;
-    const bool isFloat = targetElemType->isFloatingPointTy();
-    const bool isUnsigned = isUnsignedIntTypeName(targetTypeName);
-
-    if (node.op == "+=") {
-        updated = isFloat
-            ? builder->CreateFAdd(curVal, convertedRhs, "faddassign")
-            : builder->CreateAdd(curVal, convertedRhs, "addassign");
-    } else if (node.op == "-=") {
-        updated = isFloat
-            ? builder->CreateFSub(curVal, convertedRhs, "fsubassign")
-            : builder->CreateSub(curVal, convertedRhs, "subassign");
-    } else if (node.op == "*=") {
-        updated = isFloat
-            ? builder->CreateFMul(curVal, convertedRhs, "fmulassign")
-            : builder->CreateMul(curVal, convertedRhs, "mulassign");
-    } else if (node.op == "/=") {
-        if (isZeroConstantValue(convertedRhs)) {
-            recordDiag(CodeGenDiag::makeDivideByZero(
-                diagFilePath_,
-                node.op,
-                {},
-                nodeLine(&node),
-                nodeCol(&node),
-                diagSourceText_
-            ));
-        }
-        if (isFloat) {
-            updated = builder->CreateFDiv(curVal, convertedRhs, "fdivassign");
-        } else {
-            updated = isUnsigned
-                ? builder->CreateUDiv(curVal, convertedRhs, "udivassign")
-                : builder->CreateSDiv(curVal, convertedRhs, "sdivassign");
-        }
-    } else if (node.op == "%=") {
-        if (isZeroConstantValue(convertedRhs)) {
-            recordDiag(CodeGenDiag::makeDivideByZero(
-                diagFilePath_,
-                node.op,
-                {},
-                nodeLine(&node),
-                nodeCol(&node),
-                diagSourceText_
-            ));
-        }
-        updated = isUnsigned
-            ? builder->CreateURem(curVal, convertedRhs, "uremassign")
-            : builder->CreateSRem(curVal, convertedRhs, "sremassign");
-    } else if (node.op == "&=") {
-        updated = builder->CreateAnd(curVal, convertedRhs, "andassign");
-    } else if (node.op == "|=") {
-        updated = builder->CreateOr(curVal, convertedRhs, "orassign");
-    } else if (node.op == "^=") {
-        updated = builder->CreateXor(curVal, convertedRhs, "xorassign");
-    } else if (node.op == "<<=") {
-        llvm::Value* shiftAmt = builder->CreateZExtOrTrunc(convertedRhs, targetElemType, "shlamt");
-        updated = builder->CreateShl(curVal, shiftAmt, "shlassign");
-    } else if (node.op == ">>=") {
-        llvm::Value* shiftAmt = builder->CreateZExtOrTrunc(convertedRhs, targetElemType, "shramt");
-        updated = isUnsigned
-            ? builder->CreateLShr(curVal, shiftAmt, "lshrassign")
-            : builder->CreateAShr(curVal, shiftAmt, "ashrassign");
-    } else {
-        throw std::runtime_error("Unsupported assignment operator: " + node.op);
+    TypeInfo ptrTy;
+    bool writable = false;
+    llvm::Value* targetAddr = generateAddressOfExpression(node.target.get(), &ptrTy, &writable);
+    if (!targetAddr) {
+        reportErrorAt("C010", "Assignment target is not addressable", targetSpan);
+        return;
+    }
+    if (!writable) {
+        reportErrorAt("C002", "Cannot assign to immutable target", targetSpan);
+        return;
     }
 
-    builder->CreateStore(updated, targetPtr);
-    lastValue = updated;
-    lastTypeName = targetTypeName;
-    lastIsString = targetIsString;
+    TypeInfo elemTy = ptrTy.derefOnce();
+    TypeInfo rhsTy;
+    llvm::Value* rhsVal = generateExpression(node.value.get(), &rhsTy, nullptr, nullptr, &elemTy);
+    rhsVal = requireValue(rhsVal, rhsTy, node.value ? node.value->span : node.span);
+
+    if (isCompound) {
+        if (elemTy.isArray && elemTy.pointerDepth == 0) {
+            reportErrorAt("C005", "Compound assignment is not supported on array target", node.span);
+            return;
+        }
+        llvm::Type* elemLLVMTy = resolveLLVMType(elemTy);
+        if (!elemLLVMTy || elemLLVMTy->isVoidTy()) {
+            reportErrorAt("C005", "Invalid target type in compound assignment", targetSpan);
+            return;
+        }
+        llvm::Value* curVal = builder->CreateLoad(elemLLVMTy, targetAddr, "target.cur");
+        llvm::Value* res = emitCompoundAssignmentOp(node.op, curVal, elemTy, rhsVal, rhsTy, node.span);
+        consumeTempString(res);
+        builder->CreateStore(res, targetAddr);
+        lastTypeInfo = elemTy;
+        lastValue = res;
+        lastValueIsPointer = elemTy.isPointer() || elemTy.isStringType();
+        lastValueIsLValue = false;
+        lastValueIsMutable = false;
+        return;
+    }
+
+    if (elemTy.isArray && elemTy.pointerDepth == 0) {
+        emitArrayCopy(targetAddr, rhsVal, elemTy, &rhsTy, node.span);
+        lastTypeInfo = elemTy;
+        lastValue = rhsVal;
+        return;
+    }
+
+    if (elemTy.isPointer() && dynamic_cast<StringASTNode*>(node.value.get())) {
+        reportErrorAt("C002", "Cannot assign string literal to mutable pointer target", node.span);
+    }
+    if (elemTy.isPointer()) {
+        if (canEscapedLocalPointer(rhsVal, rhsTy)) {
+            reportWarningAt("W006", "Assigning address of local stack object to pointer target", node.span);
+            localPointerHolders.insert(targetAddr->stripPointerCasts());
+        } else {
+            localPointerHolders.erase(targetAddr->stripPointerCasts());
+        }
+    }
+
+    consumeTempString(rhsVal);
+    llvm::Value* coerced = castValueToType(rhsVal, rhsTy, elemTy, node.span);
+    consumeTempString(coerced);
+    builder->CreateStore(coerced, targetAddr);
+    lastTypeInfo = elemTy;
+    lastValue = coerced;
+    lastValueIsPointer = elemTy.isPointer() || elemTy.isStringType();
+    lastValueIsLValue = false;
+    lastValueIsMutable = false;
+}
+
+void CodeGen::visit(ProgramASTNode& node) {
+    currentProgramAST = &node;
+    isGeneratingProgram = true;
+    strictTypeCheckPhase = false;
+    scopes.clear();
+    scopes.emplace_back();
+    scopeDecayedArrayKeys.clear();
+    structLayouts.clear();
+    structLayoutAliases.clear();
+    enumValues.clear();
+    enumValueAliases.clear();
+    enumTypeIds.clear();
+    functionTable.clear();
+        genericFunctions.clear();
+    activeGenericBindings.clear();
+
+    typeAliases.clear();
+    importedModules.clear();
+    declaredModules.clear();
+    declaredTopLevelVars.clear();
+    pendingRuntimeGlobalInits.clear();
+    currentModulePrefix.clear();
+
+    initializeDebugInfo(sourceFileName, false);
+
+    auto joinModulePath = [](const std::vector<std::string>& path) -> std::string {
+        std::string out;
+        for (std::size_t i = 0; i < path.size(); ++i) {
+            if (i > 0) out += "::";
+            out += path[i];
+        }
+        return out;
+    };
+
+    for (const auto& stmt : node.statements) {
+        if (!stmt) continue;
+        if (auto* mod = dynamic_cast<ModuleDeclASTNode*>(stmt.get())) {
+            const std::string m = joinModulePath(mod->path);
+            if (!m.empty()) {
+                declaredModules.insert(m);
+            }
+        }
+    }
+
+    currentModulePrefix.clear();
+    for (const auto& stmt : node.statements) {
+        if (!stmt) continue;
+        if (auto* mod = dynamic_cast<ModuleDeclASTNode*>(stmt.get())) {
+            currentModulePrefix = joinPath(mod->path, "__");
+        } else if (auto* impDecl = dynamic_cast<ImportDeclASTNode*>(stmt.get())) {
+            visit(*impDecl);
+        } else if (auto* st = dynamic_cast<StructDeclASTNode*>(stmt.get())) {
+            registerStructOrUnionStub(st->name, false, st->fields, st->span);
+        } else if (auto* un = dynamic_cast<UnionDeclASTNode*>(stmt.get())) {
+            registerStructOrUnionStub(un->name, true, un->fields, un->span);
+        } else if (auto* en = dynamic_cast<EnumDeclASTNode*>(stmt.get())) {
+            registerEnumDecl(*en);
+        } else if (auto* ta = dynamic_cast<TypeAliasASTNode*>(stmt.get())) {
+            typeAliases[applyModulePrefix(ta->name)] = ta->targetType;
+        }
+    }
+
+    strictTypeCheckPhase = true;
+    for (auto& kv : structLayouts) {
+        finalizeStructOrUnionBody(kv.second.name, Span{});
+    }
+
+    currentModulePrefix.clear();
+    for (const auto& stmt : node.statements) {
+        if (!stmt) continue;
+        if (auto* mod = dynamic_cast<ModuleDeclASTNode*>(stmt.get())) {
+            currentModulePrefix = joinPath(mod->path, "__");
+        } else if (auto* fnNode = dynamic_cast<FunctionASTNode*>(stmt.get())) {
+                        if (!fnNode->genericParams.empty()) {
+                genericFunctions[mangleSymbolName(fnNode->name)] = fnNode;
+                genericFunctions[fnNode->name] = fnNode;
+                continue;
+            }
+
+            const std::string sym = fnNode->isExtern ? fnNode->name : mangleSymbolName(fnNode->name);
+            TypeInfo retTy = resolveTypeSpec(fnNode->returnTypeSpec, fnNode->returnType, fnNode->span);
+            std::vector<TypeInfo> pTypes;
+            std::vector<std::string> pNames;
+            for (const auto& p : fnNode->parameters) {
+                if (!p) continue;
+                TypeInfo pt = resolveTypeSpec(p->typeSpec, p->type, p->span);
+                if (!pt.isPointer()) pt.isMutable = p->isMutable || p->typeSpec.isMutable;
+                pTypes.push_back(pt);
+                pNames.push_back(p->name);
+            }
+            declareFunctionPrototype(sym, retTy, pTypes, pNames, false, fnNode->isExtern, false, fnNode->span);
+        } else if (auto* imp = dynamic_cast<ImplBlockASTNode*>(stmt.get())) {
+            registerImplMethods(*imp, false);
+        }
+    }
+
+    currentModulePrefix.clear();
+    for (const auto& stmt : node.statements) {
+        if (!stmt) continue;
+        if (auto* mod = dynamic_cast<ModuleDeclASTNode*>(stmt.get())) {
+            currentModulePrefix = joinPath(mod->path, "__");
+        } else if (auto* varNode = dynamic_cast<VariableDeclarationASTNode*>(stmt.get())) {
+            declareTopLevelVariable(*varNode);
+        }
+    }
+
+    currentModulePrefix.clear();
+    for (const auto& stmt : node.statements) {
+        if (!stmt) continue;
+        if (auto* mod = dynamic_cast<ModuleDeclASTNode*>(stmt.get())) {
+            currentModulePrefix = joinPath(mod->path, "__");
+        } else if (auto* fnNode = dynamic_cast<FunctionASTNode*>(stmt.get())) {
+                        if (!fnNode->genericParams.empty()) continue;
+
+            if (!fnNode->isExtern) {
+                const std::string sym = mangleSymbolName(fnNode->name);
+                const auto fIt = functionTable.find(sym);
+                if (fIt != functionTable.end()) {
+                    emitFunctionBody(*fnNode, sym, fIt->second.returnType, fIt->second.paramTypes, false, nullptr);
+                }
+            }
+        } else if (auto* imp = dynamic_cast<ImplBlockASTNode*>(stmt.get())) {
+            registerImplMethods(*imp, true);
+        } else if (!dynamic_cast<StructDeclASTNode*>(stmt.get()) &&
+                   !dynamic_cast<UnionDeclASTNode*>(stmt.get()) &&
+                   !dynamic_cast<EnumDeclASTNode*>(stmt.get()) &&
+                   !dynamic_cast<TypeAliasASTNode*>(stmt.get()) &&
+                   !dynamic_cast<VariableDeclarationASTNode*>(stmt.get()) &&
+                   !dynamic_cast<ImportDeclASTNode*>(stmt.get())) {
+            generateStatement(stmt.get());
+        }
+    }
+    currentModulePrefix.clear();
+
+    emitGlobalInitCTORIfNeeded();
+    finalizeDebugInfo();
+    verifyModuleWithDiagnostics("ProgramASTNode");
+    isGeneratingProgram = false;
 }
 
 void CodeGen::visit(ModuleDeclASTNode& node) {
-    std::string modName;
-    for (std::size_t i = 0; i < node.path.size(); ++i) {
-        if (i > 0) {
-            modName += "__";
-        }
-        modName += node.path[i];
+    const std::string modName = joinPath(node.path, "::");
+    if (!modName.empty()) {
+        declaredModules.insert(modName);
     }
-    currentModulePrefix = modName;
+    currentModulePrefix = joinPath(node.path, "__");
 }
 
 void CodeGen::visit(ImportDeclASTNode& node) {
     if (node.path.empty()) {
+        reportErrorAt("C001", "Empty module path in import declaration", node.span);
         return;
     }
-
-    std::string sourcePrefix;
+    std::string fullMod;
     for (std::size_t i = 0; i < node.path.size(); ++i) {
-        if (i > 0) {
-            sourcePrefix += "__";
-        }
-        sourcePrefix += node.path[i];
+        if (i > 0) fullMod += "::";
+        fullMod += node.path[i];
     }
-
-    const std::string& leaf = node.path.back();
-    importedAliases[leaf] = sourcePrefix;
-    importedSymbols.insert(leaf);
-    importedSymbols.insert(sourcePrefix);
-}
-
-void CodeGen::visit(ParameterASTNode&) {}
-
-void CodeGen::visit(StructDeclASTNode& node) {
-    const std::string structName = applyModulePrefix(node.name);
-    std::vector<llvm::Type*> fieldTypes;
-    StructInfo info;
-    fieldTypes.reserve(node.fields.size());
-    info.fieldTypeNames.reserve(node.fields.size());
-    info.isUnion = false;
-
-    for (unsigned i = 0; i < static_cast<unsigned>(node.fields.size()); ++i) {
-        const auto& f = node.fields[i];
-        const std::string fTypeName = resolveTypeName(f.type, "i64");
-        fieldTypes.push_back(getTypeFromSpec(f.type, "i64", &node));
-        info.fieldIndices[f.name] = i;
-        info.fieldTypeNames.push_back(fTypeName);
-    }
-
-    llvm::StructType* stTy = llvm::StructType::create(*context, fieldTypes, structName);
-    info.llvmType = stTy;
-    structTable[structName] = std::move(info);
-    if (structName != node.name && !structTable.count(node.name)) {
-        structTable[node.name] = structTable[structName];
-    }
-}
-
-void CodeGen::visit(UnionDeclASTNode& node) {
-    if (node.fields.empty()) {
-        return;
-    }
-
-    const std::string unionName = applyModulePrefix(node.name);
-    const llvm::DataLayout dl(module.get());
-    uint64_t maxSize = 0;
-    unsigned maxAlign = 1;
-    llvm::Type* bestType = nullptr;
-    std::string bestTypeName = "i64";
-
-    for (const auto& f : node.fields) {
-        llvm::Type* fTy = getTypeFromSpec(f.type, "i64", &node);
-        const uint64_t sz = dl.getTypeAllocSize(fTy);
-        const unsigned al = dl.getABITypeAlign(fTy).value();
-        if (sz > maxSize || (sz == maxSize && al > maxAlign)) {
-            maxSize = sz;
-            maxAlign = al;
-            bestType = fTy;
-            bestTypeName = resolveTypeName(f.type, "i64");
-        }
-    }
-
-    if (!bestType) {
-        bestType = builder->getInt64Ty();
-    }
-
-    StructInfo info;
-    llvm::StructType* stTy = llvm::StructType::create(*context, {bestType}, unionName);
-    info.llvmType = stTy;
-    info.isUnion = true;
-    for (const auto& f : node.fields) {
-        info.fieldIndices[f.name] = 0;
-        info.fieldTypeNames.push_back(resolveTypeName(f.type, bestTypeName));
-    }
-    structTable[unionName] = std::move(info);
-    if (unionName != node.name && !structTable.count(node.name)) {
-        structTable[node.name] = structTable[unionName];
-    }
-}
-
-void CodeGen::visit(EnumDeclASTNode& node) {
-    const std::string enumName = applyModulePrefix(node.name);
-
-    enumTypes.insert(node.name);
-    enumTypes.insert(enumName);
-
-    for (std::size_t i = 0; i < node.variants.size(); ++i) {
-        const std::string qualified = enumName + "__" + node.variants[i];
-        enumConstants[qualified] = static_cast<long long>(i);
-        if (enumName != node.name) {
-            enumConstants[node.name + "__" + node.variants[i]] = static_cast<long long>(i);
-        }
-    }
-}
-
-void CodeGen::visit(WildcardPatternASTNode&) {
-    lastValue = builder->getInt1(true);
-    lastTypeName = "bool";
-    lastIsString = false;
-}
-
-void CodeGen::visit(LiteralPatternASTNode& node) {
-    if (!node.literal || !currentMatchScrutinee) {
-        lastValue = builder->getInt1(false);
-        lastTypeName = "bool";
-        lastIsString = false;
-        return;
-    }
-
-    llvm::Value* patVal = generateExpression(node.literal.get());
-    llvm::Type* scrTy = currentMatchScrutinee->getType();
-
-    if (scrTy != patVal->getType()) {
-        if (scrTy->isIntegerTy() && patVal->getType()->isIntegerTy()) {
-            patVal = castValueToType(patVal, currentMatchScrutineeTypeName, scrTy, node.literal.get());
-        } else if (scrTy->isFloatingPointTy() && patVal->getType()->isFloatingPointTy()) {
-            patVal = castValueToType(patVal, currentMatchScrutineeTypeName, scrTy, node.literal.get());
-        } else if (scrTy->isPointerTy() && patVal->getType()->isPointerTy()) {
-            patVal = builder->CreatePointerCast(patVal, scrTy, "pat.ptrcast");
-        } else {
-            lastValue = builder->getInt1(false);
-            lastTypeName = "bool";
-            lastIsString = false;
-            return;
-        }
-    }
-
-    if (scrTy->isFloatingPointTy()) {
-        lastValue = builder->CreateFCmpOEQ(currentMatchScrutinee, patVal, "pat.fcmp");
-    } else {
-        lastValue = builder->CreateICmpEQ(currentMatchScrutinee, patVal, "pat.icmp");
-    }
-    lastTypeName = "bool";
-    lastIsString = false;
-}
-
-void CodeGen::visit(IdentifierPatternASTNode&) {
-    lastValue = builder->getInt1(true);
-    lastTypeName = "bool";
-    lastIsString = false;
-}
-
-void CodeGen::visit(PathPatternASTNode& node) {
-    if (!currentMatchScrutinee || node.path.empty()) {
-        lastValue = builder->getInt1(false);
-        lastTypeName = "bool";
-        lastIsString = false;
-        return;
-    }
-
-    std::string mangled;
-    for (std::size_t i = 0; i < node.path.size(); ++i) {
-        if (i > 0) {
-            mangled += "__";
-        }
-        mangled += node.path[i];
-    }
-
-    const auto enumIt = enumConstants.find(mangled);
-    if (enumIt != enumConstants.end() && currentMatchScrutinee->getType()->isIntegerTy()) {
-        llvm::Value* enumVal = llvm::ConstantInt::get(
-            currentMatchScrutinee->getType(),
-            static_cast<uint64_t>(enumIt->second),
-            true
-        );
-        lastValue = builder->CreateICmpEQ(currentMatchScrutinee, enumVal, "pat.enumcmp");
-        lastTypeName = "bool";
-        lastIsString = false;
-        return;
-    }
-
-    lastValue = builder->getInt1(false);
-    lastTypeName = "bool";
-    lastIsString = false;
-}
-
-void CodeGen::visit(MatchArmASTNode& node) {
-    if (node.hasBlockBody) {
-        for (const auto& stmt : node.bodyStatements) {
-            generateStatement(stmt.get());
-            if (builder->GetInsertBlock()->getTerminator()) {
+    bool foundModule = (declaredModules.count(fullMod) != 0);
+    if (!foundModule) {
+        const std::string prefix = fullMod + "::";
+        for (const auto& dm : declaredModules) {
+            if (dm.compare(0, prefix.size(), prefix) == 0) {
+                foundModule = true;
                 break;
             }
         }
-    } else if (node.bodyExpr) {
-        std::string exprType;
-        bool exprStr = false;
-        llvm::Value* val = generateExpression(node.bodyExpr.get(), &exprType, &exprStr);
-        lastValue = val;
-        lastTypeName = exprType;
-        lastIsString = exprStr;
     }
+    if (!foundModule) {
+        reportErrorAt("C001", "Undefined module '" + fullMod + "' in import", node.span);
+        return;
+    }
+    const std::string& targetMod = node.path.back();
+    const std::string mangledMod = joinPath(node.path, "__");
+    if (!targetMod.empty() && !mangledMod.empty()) {
+        importedModules[targetMod] = mangledMod;
+        importedModules[fullMod] = mangledMod;
+        importedModules[mangledMod] = mangledMod;
+    }
+}
+
+void CodeGen::visit(TypeAliasASTNode& node) {
+    const std::string fullName = applyModulePrefix(node.name);
+    typeAliases[fullName] = node.targetType;
+}
+
+void CodeGen::visit(StructDeclASTNode& node) {
+    if (!findStructLayout(node.name)) {
+        registerStructOrUnionStub(node.name, false, node.fields, node.span);
+    }
+    finalizeStructOrUnionBody(node.name, node.span);
+}
+
+void CodeGen::visit(UnionDeclASTNode& node) {
+    if (!findStructLayout(node.name)) {
+        registerStructOrUnionStub(node.name, true, node.fields, node.span);
+    }
+    finalizeStructOrUnionBody(node.name, node.span);
+}
+
+void CodeGen::visit(EnumDeclASTNode& node) {
+    const std::string fullName = applyModulePrefix(node.name);
+    if (enumValues.count(fullName) == 0) {
+        registerEnumDecl(node);
+    }
+}
+
+void CodeGen::visit(WildcardPatternASTNode& node) {
+    (void)node;
+    if (!requireInsertBlock(node.span, "visit(WildcardPatternASTNode)")) return;
+    lastTypeInfo = makeBuiltinTypeInfo("bool");
+    lastValue = llvm::ConstantInt::get(getBoolType(), 1, false);
+}
+
+void CodeGen::visit(LiteralPatternASTNode& node) {
+    if (!requireInsertBlock(node.span, "visit(LiteralPatternASTNode)")) return;
+    if (!node.literal) {
+        lastTypeInfo = makeBuiltinTypeInfo("bool");
+        lastValue = llvm::ConstantInt::get(getBoolType(), 0, false);
+        return;
+    }
+
+    TypeInfo patTy;
+    llvm::Value* patVal = generateExpression(node.literal.get(), &patTy, nullptr, nullptr, &currentMatchType);
+    patVal = requireValue(patVal, patTy, node.span);
+
+    if (currentMatchIsString || patTy.isStringType()) {
+        lastTypeInfo = makeBuiltinTypeInfo("bool");
+        lastValue = emitStringEquals(currentMatchValue, patVal, false);
+        return;
+    }
+
+    llvm::Value* lhs = currentMatchValue;
+    llvm::Value* rhs = patVal;
+    if (lhs && rhs && lhs->getType() != rhs->getType()) {
+        if (lhs->getType()->isFloatingPointTy() || rhs->getType()->isFloatingPointTy()) {
+            const bool useF64 = lhs->getType()->isDoubleTy() || rhs->getType()->isDoubleTy();
+            TypeInfo fTy = makeBuiltinTypeInfo(useF64 ? "f64" : "f32");
+            lhs = castValueToType(lhs, currentMatchType, fTy, node.span, true);
+            rhs = castValueToType(rhs, patTy, fTy, node.span, true);
+        } else if (lhs->getType()->isIntegerTy() && rhs->getType()->isIntegerTy()) {
+            if (lhs->getType()->getIntegerBitWidth() >= rhs->getType()->getIntegerBitWidth()) {
+                rhs = castValueToType(rhs, patTy, currentMatchType, node.span, true);
+            } else {
+                lhs = castValueToType(lhs, currentMatchType, patTy, node.span, true);
+            }
+        }
+    }
+
+    lastTypeInfo = makeBuiltinTypeInfo("bool");
+    if (!lhs || !rhs) {
+        lastValue = llvm::ConstantInt::get(getBoolType(), 0, false);
+    } else if (lhs->getType()->isFloatingPointTy()) {
+        lastValue = builder->CreateFCmpOEQ(lhs, rhs, "pat.feq");
+    } else {
+        lastValue = builder->CreateICmpEQ(lhs, rhs, "pat.eq");
+    }
+}
+
+void CodeGen::visit(IdentifierPatternASTNode& node) {
+    if (!requireInsertBlock(node.span, "visit(IdentifierPatternASTNode)")) return;
+    if (node.name == "_") {
+        lastTypeInfo = makeBuiltinTypeInfo("bool");
+        lastValue = llvm::ConstantInt::get(getBoolType(), 1, false);
+        return;
+    }
+
+    TypeInfo bindTy = currentMatchType;
+    if (!bindTy.isPointer()) {
+        bindTy.isMutable = node.isMutable;
+    }
+    llvm::Type* llvmBindTy = resolveLLVMType(bindTy);
+    if (!llvmBindTy || llvmBindTy->isVoidTy()) llvmBindTy = getInt64Type();
+
+    llvm::Value* allocaPtr = createEntryAlloca(currentFunction, llvmBindTy, node.name + ".pat");
+    if (currentMatchValue) {
+        llvm::Value* coerced = castValueToType(currentMatchValue, currentMatchType, bindTy, node.span);
+        builder->CreateStore(coerced, allocaPtr);
+    }
+
+    VarBinding vb;
+    vb.pointer = allocaPtr;
+    vb.llvmType = llvmBindTy;
+    vb.typeInfo = bindTy;
+    vb.isMutable = node.isMutable;
+    vb.isConst = !node.isMutable;
+    vb.isString = bindTy.isStringType();
+    vb.isStackLocal = true;
+    vb.declLine = node.span.isValid() ? node.span.start.line : 1u;
+    vb.declColumn = node.span.isValid() ? node.span.start.column : 1u;
+    vb.declLength = node.name.empty() ? 1u : static_cast<uint32_t>(CodeGenDiag::utf8CodepointCount(node.name));
+    declareVariable(node.name, vb);
+    emitVariableDebugInfo(scopes.back()[node.name], node.name, vb.declLine, vb.declColumn, false, 1);
+
+    lastTypeInfo = makeBuiltinTypeInfo("bool");
+    lastValue = llvm::ConstantInt::get(getBoolType(), 1, false);
+}
+
+void CodeGen::visit(PathPatternASTNode& node) {
+    if (!requireInsertBlock(node.span, "visit(PathPatternASTNode)")) return;
+    TypeInfo pTy;
+    llvm::Value* pVal = nullptr;
+    bool isPtr = false;
+    bool isLVal = false;
+    bool isMut = false;
+    if (!resolvePathValue(node.path, node.span, pTy, pVal, isPtr, isLVal, isMut) || !pVal) {
+        lastTypeInfo = makeBuiltinTypeInfo("bool");
+        lastValue = llvm::ConstantInt::get(getBoolType(), 0, false);
+        return;
+    }
+    llvm::Value* rval = ensureRValue(pVal, pTy, isLVal, node.span);
+    llvm::Value* lhs = currentMatchValue;
+    llvm::Value* rhs = rval;
+    if (lhs && rhs && lhs->getType() != rhs->getType() && lhs->getType()->isIntegerTy() && rhs->getType()->isIntegerTy()) {
+        if (lhs->getType()->getIntegerBitWidth() >= rhs->getType()->getIntegerBitWidth()) {
+            rhs = castValueToType(rhs, pTy, currentMatchType, node.span, true);
+        } else {
+            lhs = castValueToType(lhs, currentMatchType, pTy, node.span, true);
+        }
+    }
+    lastTypeInfo = makeBuiltinTypeInfo("bool");
+    lastValue = (lhs && rhs) ? builder->CreateICmpEQ(lhs, rhs, "pat.path.eq") : llvm::ConstantInt::get(getBoolType(), 0, false);
+}
+
+void CodeGen::visit(MatchArmASTNode& node) {
+    if (!requireInsertBlock(node.span, "visit(MatchArmASTNode)")) return;
+    pushScope();
+
+    llvm::Value* condVal = llvm::ConstantInt::get(getBoolType(), 1, false);
+    if (node.pattern) {
+        TypeInfo patTy;
+        llvm::Value* pv = generateExpression(node.pattern.get(), &patTy);
+        pv = requireValue(pv, patTy, node.pattern ? node.pattern->span : node.span);
+        condVal = castValueToType(pv, patTy, makeBuiltinTypeInfo("bool"), node.span);
+    }
+
+    llvm::BasicBlock* bodyBB = llvm::BasicBlock::Create(context, "match.arm.body", currentFunction);
+    llvm::BasicBlock* skipBB = llvm::BasicBlock::Create(context, "match.arm.skip", currentFunction);
+    auto* cc = llvm::dyn_cast<llvm::ConstantInt>(condVal);
+    if (cc && cc->isOne()) builder->CreateBr(bodyBB);
+    else builder->CreateCondBr(condVal, bodyBB, skipBB);
+
+    builder->SetInsertPoint(bodyBB);
+    
+
+    builder->SetInsertPoint(bodyBB);
+    llvm::Value* armVal = nullptr;
+    TypeInfo armTy = makeBuiltinTypeInfo("void");
+    bool armHasValue = false;
+
+    if (node.hasBlockBody) {
+        for (size_t i = 0; i < node.bodyStatements.size(); ++i) {
+            const auto& stmt = node.bodyStatements[i];
+            if (!stmt) continue;
+            if (builder->GetInsertBlock() && blockHasTerminator(builder->GetInsertBlock())) break;
+            if (i + 1 == node.bodyStatements.size()) {
+                lastValue = nullptr;
+                lastTypeInfo = makeBuiltinTypeInfo("void");
+            }
+            generateStatement(stmt.get());
+        }
+        if (lastValue && lastTypeInfo.kind != TypeInfo::Kind::Void) {
+            armVal = lastValue;
+            armTy = lastTypeInfo;
+            armHasValue = true;
+        }
+    } else if (node.bodyExpr) {
+        armVal = generateExpression(node.bodyExpr.get(), &armTy, nullptr, nullptr, activeExpectedType);
+        if (armVal && armTy.kind != TypeInfo::Kind::Void) {
+            armHasValue = true;
+        }
+    }
+
+    if (currentMatchResults && armHasValue && builder->GetInsertBlock() && !blockHasTerminator(builder->GetInsertBlock())) {
+        currentMatchResults->push_back(MatchArmResult{builder->GetInsertBlock(), armVal, armTy});
+    }
+
+    if (currentMatchDoneBB) {
+        emitBranchIfNotTerminated(currentMatchDoneBB);
+    }
+
+    builder->SetInsertPoint(skipBB);
+    popScope();
+    lastTypeInfo = makeBuiltinTypeInfo("void");
+    lastValue = nullptr;
 }
 
 void CodeGen::visit(MatchASTNode& node) {
-    std::string scrTypeName;
-    llvm::Value* scrutineeVal = generateExpression(node.scrutinee.get(), &scrTypeName);
-    llvm::Function* fn = builder->GetInsertBlock()->getParent();
-    llvm::BasicBlock* doneBlock = llvm::BasicBlock::Create(*context, "match.done", fn);
+    if (!requireInsertBlock(node.span, "visit(MatchASTNode)")) return;
 
-    llvm::AllocaInst* resultSlot = nullptr;
-    std::string resultTypeName = "i64";
-    bool resultIsString = false;
-    bool hasAnyResult = false;
+    TypeInfo scrTy;
+    llvm::Value* scrVal = generateExpression(node.scrutinee.get(), &scrTy);
+    scrVal = requireValue(scrVal, scrTy, node.scrutinee ? node.scrutinee->span : node.span);
 
-    auto emitArmBodyWithBindings = [&](const MatchArmASTNode& arm) {
-        pushScope();
-        if (auto* idPat = dynamic_cast<IdentifierPatternASTNode*>(arm.pattern.get())) {
-            const std::string pTypeName = !scrTypeName.empty()
-                ? scrTypeName
-                : inferTypeNameFromLLVMType(scrutineeVal->getType());
-            llvm::AllocaInst* alloc = builder->CreateAlloca(
-                scrutineeVal->getType(),
-                nullptr,
-                idPat->name
-            );
-            builder->CreateStore(scrutineeVal, alloc);
-            declareInCurrentScope(
-                idPat->name,
-                VariableInfo{alloc, pTypeName, inferPointeeTypeName(pTypeName), isStringTypeName(pTypeName)}
-            );
+    const TypeInfo savedMatchTy = currentMatchType;
+    llvm::Value* savedMatchVal = currentMatchValue;
+    const bool savedMatchStr = currentMatchIsString;
+    llvm::BasicBlock* savedMatchDone = currentMatchDoneBB;
+
+    currentMatchType = scrTy;
+    currentMatchValue = scrVal;
+    currentMatchIsString = scrTy.isStringType();
+    llvm::BasicBlock* doneBB = llvm::BasicBlock::Create(context, "match.done", currentFunction);
+    currentMatchDoneBB = doneBB;
+
+    std::vector<MatchArmResult> armResults;
+    auto* savedMatchResults = currentMatchResults;
+    currentMatchResults = &armResults;
+
+
+    for (const auto& arm : node.arms) {
+        if (!arm) continue;
+        if (!builder->GetInsertBlock() || blockHasTerminator(builder->GetInsertBlock())) break;
+        generateStatement(arm.get());
+    }
+
+    if (builder->GetInsertBlock() && !blockHasTerminator(builder->GetInsertBlock())) {
+        llvm::BasicBlock* fallthroughBB = builder->GetInsertBlock();
+        if (llvm::pred_empty(fallthroughBB) || !isBlockReachable(fallthroughBB)) {
+            builder->CreateUnreachable();
+        } else if ((scrTy.kind == TypeInfo::Kind::Enum && !scrTy.isPointer() && !scrTy.isArray) || !armResults.empty()) {
+            emitRuntimePanicTrap("non-exhaustive match", "match.nonexhaustive");
+        } else {
+            builder->CreateBr(doneBB);
         }
-        const_cast<MatchArmASTNode&>(arm).accept(*this);
-        if (!arm.hasBlockBody && lastValue && !lastValue->getType()->isVoidTy()) {
-            if (!resultSlot) {
-                const auto savedIP = builder->saveIP();
-                builder->SetInsertPoint(&fn->getEntryBlock(), fn->getEntryBlock().begin());
-                resultSlot = builder->CreateAlloca(lastValue->getType(), nullptr, "match.res");
-                builder->restoreIP(savedIP);
-                resultTypeName = lastTypeName;
-                resultIsString = lastIsString;
+    }
+
+    currentMatchType = savedMatchTy;
+    currentMatchValue = savedMatchVal;
+    currentMatchIsString = savedMatchStr;
+    currentMatchDoneBB = savedMatchDone;
+    currentMatchResults = savedMatchResults;
+
+    builder->SetInsertPoint(doneBB);
+    if (llvm::pred_empty(doneBB) || !isBlockReachable(doneBB)) {
+        builder->CreateUnreachable();
+        lastTypeInfo = makeBuiltinTypeInfo("void");
+        lastValue = nullptr;
+    } else if (!armResults.empty()) {
+        TypeInfo resTy = (activeExpectedType && activeExpectedType->kind != TypeInfo::Kind::Void)
+            ? *activeExpectedType
+            : armResults.front().type;
+        llvm::Type* resLLVM = resolveLLVMType(resTy);
+        if (resLLVM && !resLLVM->isVoidTy()) {
+            llvm::PHINode* phi = builder->CreatePHI(resLLVM, static_cast<unsigned>(armResults.size()), "match.val");
+            for (const auto& ar : armResults) {
+                llvm::Value* v = ar.value;
+                if (v->getType() != resLLVM && ar.block && ar.block->getTerminator()) {
+                    llvm::IRBuilder<>::InsertPointGuard guard(*builder);
+                    builder->SetInsertPoint(ar.block->getTerminator());
+                    v = castValueToType(v, ar.type, resTy, node.span);
+                }
+                phi->addIncoming(v, ar.block);
             }
-            llvm::Value* storedVal = castValueToType(
-                lastValue,
-                resultTypeName,
-                resultSlot->getAllocatedType(),
-                arm.bodyExpr.get()
-            );
-            builder->CreateStore(storedVal, resultSlot);
-            hasAnyResult = true;
+            lastTypeInfo = resTy;
+            lastValue = phi;
+            lastValueIsPointer = resTy.isPointer() || resTy.isStringType();
+            lastValueIsLValue = false;
+            lastValueIsMutable = false;
+        } else {
+            lastTypeInfo = makeBuiltinTypeInfo("void");
+            lastValue = nullptr;
+        }
+    } else {
+        lastTypeInfo = makeBuiltinTypeInfo("void");
+        lastValue = nullptr;
+    }
+}
+
+
+void CodeGen::visit(IfASTNode& node) {
+    if (!requireInsertBlock(node.span, "visit(IfASTNode)")) return;
+
+    TypeInfo condTy;
+    llvm::Value* condVal = generateExpression(node.condition.get(), &condTy);
+    condVal = requireValue(condVal, condTy, node.condition ? node.condition->span : node.span);
+    llvm::Value* condBool = castValueToType(condVal, condTy, makeBuiltinTypeInfo("bool"), node.condition ? node.condition->span : node.span);
+
+    llvm::BasicBlock* thenBB = llvm::BasicBlock::Create(context, "if.then", currentFunction);
+    llvm::BasicBlock* elseBB = !node.elseStatements.empty() ? llvm::BasicBlock::Create(context, "if.else", currentFunction) : nullptr;
+    llvm::BasicBlock* mergeBB = llvm::BasicBlock::Create(context, "if.end", currentFunction);
+
+    builder->CreateCondBr(condBool, thenBB, elseBB ? elseBB : mergeBB);
+
+    builder->SetInsertPoint(thenBB);
+    pushScope();
+    for (const auto& stmt : node.statements) {
+        if (!stmt) continue;
+        if (builder->GetInsertBlock() && blockHasTerminator(builder->GetInsertBlock())) break;
+        generateStatement(stmt.get());
+    }
+    popScope();
+    emitBranchIfNotTerminated(mergeBB);
+
+    if (elseBB) {
+        builder->SetInsertPoint(elseBB);
+        pushScope();
+        for (const auto& stmt : node.elseStatements) {
+            if (!stmt) continue;
+            if (builder->GetInsertBlock() && blockHasTerminator(builder->GetInsertBlock())) break;
+            generateStatement(stmt.get());
         }
         popScope();
-    };
-
-    for (std::size_t i = 0; i < node.arms.size(); ++i) {
-        const auto& arm = node.arms[i];
-        const bool isIrrefutable =
-            dynamic_cast<WildcardPatternASTNode*>(arm->pattern.get()) != nullptr ||
-            dynamic_cast<IdentifierPatternASTNode*>(arm->pattern.get()) != nullptr;
-
-        llvm::BasicBlock* armBodyBlock = llvm::BasicBlock::Create(
-            *context,
-            "match.arm." + std::to_string(i),
-            fn
-        );
-
-        if (isIrrefutable) {
-            builder->CreateBr(armBodyBlock);
-            builder->SetInsertPoint(armBodyBlock);
-            emitArmBodyWithBindings(*arm);
-            if (!builder->GetInsertBlock()->getTerminator()) {
-                builder->CreateBr(doneBlock);
-            }
-            break;
-        }
-
-        llvm::BasicBlock* nextArmBlock = (i + 1 < node.arms.size())
-            ? llvm::BasicBlock::Create(*context, "match.next." + std::to_string(i), fn)
-            : doneBlock;
-
-        currentMatchScrutinee = scrutineeVal;
-        currentMatchScrutineeTypeName = scrTypeName;
-        lastValue = nullptr;
-
-        if (arm->pattern) {
-            arm->pattern->accept(*this);
-        }
-
-        llvm::Value* cond = (lastValue && lastValue->getType()->isIntegerTy(1))
-            ? lastValue
-            : builder->getInt1(false);
-        builder->CreateCondBr(cond, armBodyBlock, nextArmBlock);
-
-        builder->SetInsertPoint(armBodyBlock);
-        emitArmBodyWithBindings(*arm);
-
-        if (!builder->GetInsertBlock()->getTerminator()) {
-            builder->CreateBr(doneBlock);
-        }
-
-        builder->SetInsertPoint(nextArmBlock);
+        emitBranchIfNotTerminated(mergeBB);
     }
 
-    if (!builder->GetInsertBlock()->getTerminator()) {
-        builder->CreateBr(doneBlock);
-    }
-
-    builder->SetInsertPoint(doneBlock);
-    currentMatchScrutinee = nullptr;
-    currentMatchScrutineeTypeName.clear();
-
-    if (hasAnyResult && resultSlot) {
-        lastValue = builder->CreateLoad(resultSlot->getAllocatedType(), resultSlot, "match.val");
-        lastTypeName = resultTypeName;
-        lastIsString = resultIsString;
-    } else {
-        lastValue = builder->getInt64(0);
-        lastTypeName = "i64";
-        lastIsString = false;
+    builder->SetInsertPoint(mergeBB);
+    if (!isBlockReachable(mergeBB)) {
+        builder->CreateUnreachable();
     }
 }
 
-void CodeGen::visit(BreakASTNode& node) {
-    if (breakTargets.empty()) {
-        recordDiag(CodeGenDiag::makeLoopControlOutsideLoop(
-            diagFilePath_,
-            "break",
-            nodeLine(&node),
-            nodeCol(&node),
-            diagSourceText_
-        ));
-        throw std::runtime_error("'break' can only be used inside a loop");
-    }
-    llvm::Function* fn = builder->GetInsertBlock()->getParent();
-    builder->CreateBr(breakTargets.back());
-    createDeadContinuationBlock(fn, "after.break");
-}
+void CodeGen::visit(WhileASTNode& node) {
+    if (!requireInsertBlock(node.span, "visit(WhileASTNode)")) return;
 
-void CodeGen::visit(ContinueASTNode& node) {
-    if (continueTargets.empty()) {
-        recordDiag(CodeGenDiag::makeLoopControlOutsideLoop(
-            diagFilePath_,
-            "continue",
-            nodeLine(&node),
-            nodeCol(&node),
-            diagSourceText_
-        ));
-        throw std::runtime_error("'continue' can only be used inside a loop");
-    }
-    llvm::Function* fn = builder->GetInsertBlock()->getParent();
-    builder->CreateBr(continueTargets.back());
-    createDeadContinuationBlock(fn, "after.continue");
-}
+    llvm::BasicBlock* condBB = llvm::BasicBlock::Create(context, "while.cond", currentFunction);
+    llvm::BasicBlock* bodyBB = llvm::BasicBlock::Create(context, "while.body", currentFunction);
+    llvm::BasicBlock* exitBB = llvm::BasicBlock::Create(context, "while.exit", currentFunction);
 
-void CodeGen::visit(VariableDeclarationASTNode& node) {
-    const bool hasExplicitType =
-        !node.type.empty() ||
-        !node.typeSpec.name.empty() ||
-        node.typeSpec.pointerDepth > 0 ||
-        node.typeSpec.elementType != nullptr ||
-        node.typeSpec.isFunctionType;
+    builder->CreateBr(condBB);
+    builder->SetInsertPoint(condBB);
 
-    const std::string varTypeName = resolveTypeName(node.typeSpec, node.type);
-    llvm::Type* varType = getTypeFromSpec(node.typeSpec, node.type, &node);
-    const std::string effectiveVarName =
-        (scopes.size() == 1 && !currentModulePrefix.empty())
-            ? applyModulePrefix(node.name)
-            : node.name;
-    llvm::AllocaInst* alloca = builder->CreateAlloca(varType, nullptr, effectiveVarName);
+    TypeInfo condTy;
+    llvm::Value* condVal = generateExpression(node.condition.get(), &condTy);
+    condVal = requireValue(condVal, condTy, node.condition ? node.condition->span : node.span);
+    llvm::Value* condBool = castValueToType(condVal, condTy, makeBuiltinTypeInfo("bool"), node.condition ? node.condition->span : node.span);
+    builder->CreateCondBr(condBool, bodyBB, exitBB);
 
-    std::string pointeeName = inferPointeeTypeName(varTypeName);
-    bool varIsString = isStringTypeName(varTypeName);
-
-    if (node.value) {
-        std::string rhsTypeName;
-        bool rhsIsString = false;
-        llvm::Value* value = generateExpression(node.value.get(), &rhsTypeName, &rhsIsString);
-        if (!hasExplicitType && varType->isPointerTy() && !rhsTypeName.empty()) {
-            pointeeName = inferPointeeTypeName(rhsTypeName);
-        }
-        if (isStringTypeName(varTypeName) || (!hasExplicitType && rhsIsString)) {
-            varIsString = true;
-        }
-        value = castValueToType(value, varTypeName, varType, node.value.get());
-        builder->CreateStore(value, alloca);
-    }
-
-    if (!declareInCurrentScope(node.name, VariableInfo{alloca, varTypeName, pointeeName, varIsString, node.isConst})) {
-        recordDiag(CodeGenDiag::makeDuplicateSymbol(
-            diagFilePath_,
-            "variable",
-            node.name,
-            nodeLine(&node),
-            nodeCol(&node),
-            diagSourceText_
-        ));
-        throw std::runtime_error("Variable already declared: " + node.name);
-    }
-}
-
-void CodeGen::visit(ReturnASTNode& node) {
-    llvm::BasicBlock* currentBlock = builder->GetInsertBlock();
-    llvm::Function* currentFunction = currentBlock->getParent();
-
-    if (currentFunction->getReturnType()->isVoidTy()) {
-        if (node.value) {
-            (void)generateExpression(node.value.get());
-        }
-        builder->CreateRetVoid();
-        createDeadContinuationBlock(currentFunction, "after.return");
-        return;
-    }
-
-    llvm::Value* returnValue = node.value
-        ? generateExpression(node.value.get())
-        : llvm::ConstantInt::get(currentFunction->getReturnType(), 0);
-
-    if (returnValue->getType() != currentFunction->getReturnType()) {
-        const auto fnIt = functionTable.find(currentFunction->getName().str());
-        const std::string targetRetName =
-            (fnIt != functionTable.end() && !fnIt->second.returnTypeName.empty())
-                ? fnIt->second.returnTypeName
-                : inferTypeNameFromLLVMType(currentFunction->getReturnType());
-        returnValue = castValueToType(
-            returnValue,
-            targetRetName,
-            currentFunction->getReturnType(),
-            node.value ? node.value.get() : &node
-        );
-    }
-
-    builder->CreateRet(returnValue);
-    createDeadContinuationBlock(currentFunction, "after.return");
-}
-
-void CodeGen::predeclareFunction(const FunctionASTNode& fnNode, const std::string& effectiveName) {
-    if (module->getFunction(effectiveName)) {
-        recordDiag(CodeGenDiag::makeDuplicateSymbol(
-            diagFilePath_,
-            "function",
-            effectiveName,
-            nodeLine(&fnNode),
-            nodeCol(&fnNode),
-            diagSourceText_
-        ));
-        throw std::runtime_error("Function already declared: " + effectiveName);
-    }
-
-    const std::string retName = resolveTypeName(fnNode.returnTypeSpec, fnNode.returnType);
-    llvm::Type* returnType = getTypeFromSpec(fnNode.returnTypeSpec, fnNode.returnType, &fnNode);
-
-    std::vector<llvm::Type*> parameterTypes;
-    std::vector<std::string> paramTypeNames;
-    parameterTypes.reserve(fnNode.parameters.size());
-    paramTypeNames.reserve(fnNode.parameters.size());
-
-    for (const auto& parameter : fnNode.parameters) {
-        const std::string pName = resolveTypeName(parameter->typeSpec, parameter->type);
-        parameterTypes.push_back(getTypeFromSpec(parameter->typeSpec, parameter->type, parameter.get()));
-        paramTypeNames.push_back(pName);
-    }
-
-    llvm::FunctionType* functionType = llvm::FunctionType::get(
-        returnType,
-        parameterTypes,
-        false
-    );
-
-    llvm::Function::Create(
-        functionType,
-        llvm::Function::ExternalLinkage,
-        effectiveName,
-        module.get()
-    );
-
-    functionTable[effectiveName] = FunctionInfo{
-        retName,
-        std::move(paramTypeNames),
-        returnType->isVoidTy(),
-        isStringTypeName(retName)
-    };
-}
-
-void CodeGen::emitFunctionBody(FunctionASTNode& fnNode, const std::string& effectiveName) {
-    if (fnNode.isExtern) {
-        return;
-    }
-
-    llvm::Function* function = module->getFunction(effectiveName);
-    if (!function) {
-        throw std::runtime_error("Function was not pre-declared: " + effectiveName);
-    }
-
-    const auto savedInsertPoint = builder->saveIP();
-    const auto savedScopes = scopes;
-    scopes.clear();
+    loopStack.push_back(LoopContext{condBB, exitBB});
+    builder->SetInsertPoint(bodyBB);
     pushScope();
-
-    llvm::BasicBlock* entry = llvm::BasicBlock::Create(*context, "entry", function);
-    builder->SetInsertPoint(entry);
-
-    std::size_t index = 0;
-    for (auto& argument : function->args()) {
-        const auto& parameter = fnNode.parameters[index];
-        argument.setName(parameter->name);
-
-        llvm::AllocaInst* alloca = builder->CreateAlloca(
-            argument.getType(),
-            nullptr,
-            parameter->name
-        );
-        builder->CreateStore(&argument, alloca);
-
-        const std::string pTypeName = resolveTypeName(parameter->typeSpec, parameter->type);
-        declareInCurrentScope(
-            parameter->name,
-            VariableInfo{
-                alloca,
-                pTypeName,
-                inferPointeeTypeName(pTypeName),
-                isStringTypeName(pTypeName)
-            }
-        );
-        ++index;
+    for (const auto& stmt : node.statements) {
+        if (!stmt) continue;
+        if (builder->GetInsertBlock() && blockHasTerminator(builder->GetInsertBlock())) break;
+        generateStatement(stmt.get());
     }
-
-    for (const auto& statement : fnNode.statements) {
-        generateStatement(statement.get());
-        if (builder->GetInsertBlock()->getTerminator()) {
-            break;
-        }
-    }
-
-    if (function->getReturnType()->isVoidTy()) {
-        if (!hasLiveReturnInstruction(function)) {
-            if (llvm::BasicBlock* curBB = builder->GetInsertBlock()) {
-                if (!curBB->getTerminator()) {
-                    builder->CreateRetVoid();
-                }
-            }
-        }
-        terminateUnfinishedBlocks(function);
-    } else {
-        if (!allReachablePathsReturn(function)) {
-            recordDiag(CodeGenDiag::makeMissingReturnPaths(
-                diagFilePath_,
-                effectiveName,
-                resolveTypeName(fnNode.returnTypeSpec, fnNode.returnType),
-                nodeLine(&fnNode),
-                nodeCol(&fnNode),
-                diagSourceText_
-            ));
-            terminateUnfinishedBlocks(function);
-            popScope();
-            scopes = savedScopes;
-            if (savedInsertPoint.isSet()) {
-                builder->restoreIP(savedInsertPoint);
-            }
-            throw std::runtime_error(
-                "Not all control-flow paths return a value in function: " + effectiveName
-            );
-        }
-        terminateUnfinishedBlocks(function);
-    }
-
     popScope();
-    scopes = savedScopes;
+    emitBranchIfNotTerminated(condBB);
+    loopStack.pop_back();
 
-    if (savedInsertPoint.isSet()) {
-        builder->restoreIP(savedInsertPoint);
-    }
-}
-
-void CodeGen::visit(FunctionASTNode& node) {
-    emitFunctionBody(node, getFunctionSymbolName(node.name));
-}
-
-void CodeGen::visit(ImplBlockASTNode& node) {
-    const std::string target = applyModulePrefix(node.targetType);
-    for (const auto& method : node.methods) {
-        if (method) {
-            emitFunctionBody(*method, target + "__" + method->name);
-        }
+    builder->SetInsertPoint(exitBB);
+    if (!isBlockReachable(exitBB)) {
+        builder->CreateUnreachable();
     }
 }
 
 void CodeGen::visit(ForASTNode& node) {
+    if (!requireInsertBlock(node.span, "visit(ForASTNode)")) return;
+
     pushScope();
-    generateStatement(node.initialization.get());
 
-    llvm::Function* function = builder->GetInsertBlock()->getParent();
-    llvm::BasicBlock* conditionBlock = llvm::BasicBlock::Create(
-        *context,
-        "for.condition",
-        function
-    );
-    llvm::BasicBlock* bodyBlock = llvm::BasicBlock::Create(
-        *context,
-        "for.body",
-        function
-    );
-    llvm::BasicBlock* updateBlock = llvm::BasicBlock::Create(
-        *context,
-        "for.update",
-        function
-    );
-    llvm::BasicBlock* endBlock = llvm::BasicBlock::Create(
-        *context,
-        "for.end",
-        function
-    );
-
-    breakTargets.push_back(endBlock);
-    continueTargets.push_back(updateBlock);
-
-    builder->CreateBr(conditionBlock);
-    builder->SetInsertPoint(conditionBlock);
-
-    std::string condTypeName;
-    llvm::Value* condition = generateExpression(node.condition.get(), &condTypeName);
-    if (!condition->getType()->isIntegerTy(1)) {
-        recordDiag(CodeGenDiag::makeNonBoolCondition(
-            diagFilePath_,
-            "for",
-            condTypeName,
-            {},
-            nodeLine(node.condition.get() ? node.condition.get() : &node),
-            nodeCol(node.condition.get() ? node.condition.get() : &node),
-            diagSourceText_
-        ));
-        throw std::runtime_error(
-            "The for condition must be a comparison or logical expression"
-        );
+    if (node.initialization) {
+        generateStatement(node.initialization.get());
     }
 
-    builder->CreateCondBr(condition, bodyBlock, endBlock);
+    llvm::BasicBlock* condBB = llvm::BasicBlock::Create(context, "for.cond", currentFunction);
+    llvm::BasicBlock* bodyBB = llvm::BasicBlock::Create(context, "for.body", currentFunction);
+    llvm::BasicBlock* stepBB = llvm::BasicBlock::Create(context, "for.step", currentFunction);
+    llvm::BasicBlock* exitBB = llvm::BasicBlock::Create(context, "for.exit", currentFunction);
 
-    builder->SetInsertPoint(bodyBlock);
+    emitBranchIfNotTerminated(condBB);
+    builder->SetInsertPoint(condBB);
+
+    if (node.condition) {
+        TypeInfo condTy;
+        llvm::Value* condVal = generateExpression(node.condition.get(), &condTy);
+        condVal = requireValue(condVal, condTy, node.condition ? node.condition->span : node.span);
+        llvm::Value* condBool = castValueToType(condVal, condTy, makeBuiltinTypeInfo("bool"), node.condition ? node.condition->span : node.span);
+        builder->CreateCondBr(condBool, bodyBB, exitBB);
+    } else {
+        builder->CreateBr(bodyBB);
+    }
+
+    loopStack.push_back(LoopContext{stepBB, exitBB});
+    builder->SetInsertPoint(bodyBB);
     pushScope();
-    for (const auto& statement : node.statements) {
-        generateStatement(statement.get());
-        if (builder->GetInsertBlock()->getTerminator()) {
-            break;
-        }
+    for (const auto& stmt : node.statements) {
+        if (!stmt) continue;
+        if (builder->GetInsertBlock() && blockHasTerminator(builder->GetInsertBlock())) break;
+        generateStatement(stmt.get());
     }
     popScope();
+    emitBranchIfNotTerminated(stepBB);
 
-    if (!builder->GetInsertBlock()->getTerminator()) {
-        builder->CreateBr(updateBlock);
+    builder->SetInsertPoint(stepBB);
+    if (node.update) {
+        generateStatement(node.update.get());
+    }
+    emitBranchIfNotTerminated(condBB);
+    loopStack.pop_back();
+
+    builder->SetInsertPoint(exitBB);
+    if (!isBlockReachable(exitBB)) {
+        builder->CreateUnreachable();
     }
 
-    builder->SetInsertPoint(updateBlock);
-    generateStatement(node.update.get());
-
-    if (!builder->GetInsertBlock()->getTerminator()) {
-        builder->CreateBr(conditionBlock);
-    }
-
-    builder->SetInsertPoint(endBlock);
-
-    continueTargets.pop_back();
-    breakTargets.pop_back();
     popScope();
 }
 
-void CodeGen::visit(WhileASTNode& node) {
-    llvm::Function* function = builder->GetInsertBlock()->getParent();
-    llvm::BasicBlock* conditionBlock = llvm::BasicBlock::Create(
-        *context,
-        "while.condition",
-        function
-    );
-    llvm::BasicBlock* bodyBlock = llvm::BasicBlock::Create(
-        *context,
-        "while.body",
-        function
-    );
-    llvm::BasicBlock* endBlock = llvm::BasicBlock::Create(
-        *context,
-        "while.end",
-        function
-    );
+void CodeGen::visit(LoopASTNode& node) {
+    if (!requireInsertBlock(node.span, "visit(LoopASTNode)")) return;
 
-    breakTargets.push_back(endBlock);
-    continueTargets.push_back(conditionBlock);
+    llvm::BasicBlock* bodyBB = llvm::BasicBlock::Create(context, "loop.body", currentFunction);
+    llvm::BasicBlock* exitBB = llvm::BasicBlock::Create(context, "loop.exit", currentFunction);
 
-    builder->CreateBr(conditionBlock);
-    builder->SetInsertPoint(conditionBlock);
+    builder->CreateBr(bodyBB);
+    loopStack.push_back(LoopContext{bodyBB, exitBB});
 
-    std::string condTypeName;
-    llvm::Value* condition = generateExpression(node.condition.get(), &condTypeName);
-    if (!condition->getType()->isIntegerTy(1)) {
-        recordDiag(CodeGenDiag::makeNonBoolCondition(
-            diagFilePath_,
-            "while",
-            condTypeName,
-            {},
-            nodeLine(node.condition.get() ? node.condition.get() : &node),
-            nodeCol(node.condition.get() ? node.condition.get() : &node),
-            diagSourceText_
-        ));
-        throw std::runtime_error(
-            "The while condition must be a comparison or logical expression"
-        );
-    }
-
-    builder->CreateCondBr(condition, bodyBlock, endBlock);
-
-    builder->SetInsertPoint(bodyBlock);
+    builder->SetInsertPoint(bodyBB);
     pushScope();
-    for (const auto& statement : node.statements) {
-        generateStatement(statement.get());
-        if (builder->GetInsertBlock()->getTerminator()) {
-            break;
-        }
+    for (const auto& stmt : node.statements) {
+        if (!stmt) continue;
+        if (builder->GetInsertBlock() && blockHasTerminator(builder->GetInsertBlock())) break;
+        generateStatement(stmt.get());
     }
     popScope();
+    emitBranchIfNotTerminated(bodyBB);
+    loopStack.pop_back();
 
-    if (!builder->GetInsertBlock()->getTerminator()) {
-        builder->CreateBr(conditionBlock);
+    builder->SetInsertPoint(exitBB);
+    if (!isBlockReachable(exitBB)) {
+        builder->CreateUnreachable();
     }
-
-    builder->SetInsertPoint(endBlock);
-
-    continueTargets.pop_back();
-    breakTargets.pop_back();
 }
 
-void CodeGen::visit(IfASTNode& node) {
-    std::string condTypeName;
-    llvm::Value* condition = generateExpression(node.condition.get(), &condTypeName);
-    if (!condition->getType()->isIntegerTy(1)) {
-        recordDiag(CodeGenDiag::makeNonBoolCondition(
-            diagFilePath_,
-            "if",
-            condTypeName,
-            {},
-            nodeLine(node.condition.get() ? node.condition.get() : &node),
-            nodeCol(node.condition.get() ? node.condition.get() : &node),
-            diagSourceText_
-        ));
-        throw std::runtime_error(
-            "The if condition must be a comparison or logical expression"
-        );
+void CodeGen::visit(BreakASTNode& node) {
+    if (!requireInsertBlock(node.span, "visit(BreakASTNode)")) return;
+    if (loopStack.empty()) {
+        reportErrorAt("C014", "'break' statement outside of any loop", node.span);
+        return;
     }
-
-    llvm::Function* function = builder->GetInsertBlock()->getParent();
-    llvm::BasicBlock* thenBlock = llvm::BasicBlock::Create(
-        *context,
-        "if.then",
-        function
-    );
-    llvm::BasicBlock* elseBlock = llvm::BasicBlock::Create(
-        *context,
-        "if.else",
-        function
-    );
-    llvm::BasicBlock* mergeBlock = llvm::BasicBlock::Create(
-        *context,
-        "if.end",
-        function
-    );
-
-    builder->CreateCondBr(condition, thenBlock, elseBlock);
-
-    builder->SetInsertPoint(thenBlock);
-    pushScope();
-    for (const auto& statement : node.statements) {
-        generateStatement(statement.get());
-        if (builder->GetInsertBlock()->getTerminator()) {
-            break;
-        }
-    }
-    popScope();
-
-    if (!builder->GetInsertBlock()->getTerminator()) {
-        builder->CreateBr(mergeBlock);
-    }
-
-    builder->SetInsertPoint(elseBlock);
-    pushScope();
-    for (const auto& statement : node.elseStatements) {
-        generateStatement(statement.get());
-        if (builder->GetInsertBlock()->getTerminator()) {
-            break;
-        }
-    }
-    popScope();
-
-    if (!builder->GetInsertBlock()->getTerminator()) {
-        builder->CreateBr(mergeBlock);
-    }
-
-    builder->SetInsertPoint(mergeBlock);
+    builder->CreateBr(loopStack.back().breakBlock);
+    llvm::BasicBlock* deadBB = llvm::BasicBlock::Create(context, "break.dead", currentFunction);
+    builder->SetInsertPoint(deadBB);
 }
 
-void CodeGen::visit(ProgramASTNode& node) {
-    if (module->getFunction("main")) {
-        throw std::runtime_error("Code generation has already been performed");
+void CodeGen::visit(ContinueASTNode& node) {
+    if (!requireInsertBlock(node.span, "visit(ContinueASTNode)")) return;
+    if (loopStack.empty()) {
+        reportErrorAt("C014", "'continue' statement outside of any loop", node.span);
+        return;
+    }
+    builder->CreateBr(loopStack.back().continueBlock);
+    llvm::BasicBlock* deadBB = llvm::BasicBlock::Create(context, "continue.dead", currentFunction);
+    builder->SetInsertPoint(deadBB);
+}
+
+void CodeGen::visit(ParameterASTNode& node) {
+    (void)node;
+}
+
+void CodeGen::visit(FunctionASTNode& node) {
+    const std::string sym = node.isExtern ? node.name : mangleSymbolName(node.name);
+    TypeInfo retTy = resolveTypeSpec(node.returnTypeSpec, node.returnType, node.span);
+    std::vector<TypeInfo> pTypes;
+    std::vector<std::string> pNames;
+    for (const auto& p : node.parameters) {
+        if (!p) continue;
+        TypeInfo pt = resolveTypeSpec(p->typeSpec, p->type, p->span);
+        if (!pt.isPointer()) pt.isMutable = p->isMutable || p->typeSpec.isMutable;
+        pTypes.push_back(pt);
+        pNames.push_back(p->name);
+    }
+    declareFunctionPrototype(sym, retTy, pTypes, pNames, false, node.isExtern, false, node.span);
+    if (!node.isExtern) {
+        emitFunctionBody(node, sym, retTy, pTypes, false, nullptr);
+    }
+}
+
+void CodeGen::visit(ImplBlockASTNode& node) {
+    registerImplMethods(node, true);
+}
+
+void CodeGen::visit(VariableDeclarationASTNode& node) {
+    if (scopes.size() <= 1 || node.isStatic) {
+        declareTopLevelVariable(node);
+        return;
+    }
+    if (!requireInsertBlock(node.span, "visit(VariableDeclarationASTNode)")) return;
+
+    const bool hasExplicitType = !node.type.empty() || !node.typeSpec.name.empty() ||
+                                 node.typeSpec.isFunctionType || node.typeSpec.elementType != nullptr ||
+                                 node.typeSpec.pointerDepth > 0;
+    TypeInfo varTy;
+    if (hasExplicitType) {
+        varTy = resolveTypeSpec(node.typeSpec, node.type, node.span);
+    } else if (node.value) {
+        TypeInfo hint = makeBuiltinTypeInfo("i64");
+        varTy = typeOfExprNoEmit(node.value.get());
+        if (varTy.kind == TypeInfo::Kind::Void && varTy.pointerDepth == 0 && !varTy.isArray) {
+            varTy = hint;
+        }
+    } else {
+        varTy = makeBuiltinTypeInfo("i64");
     }
 
-    diagnostics_.clear();
-    currentModulePrefix.clear();
-    importedAliases.clear();
-    importedSymbols.clear();
-    scopes.clear();
-    pushScope();
-    functionTable.clear();
-    structTable.clear();
-    enumConstants.clear();
-    enumTypes.clear();
-    breakTargets.clear();
-    continueTargets.clear();
+    if (!varTy.isPointer()) {
+        varTy.isMutable = node.isMutable || node.typeSpec.isMutable;
+    }
+    if (!varTy.isPointer() && !varTy.isArray &&
+        (varTy.kind == TypeInfo::Kind::Struct || varTy.kind == TypeInfo::Kind::Union)) {
+        finalizeStructOrUnionBody(varTy.name, node.span);
+    }
+    if (varTy.isArray && varTy.pointerDepth == 0) {
+        validateArrayAllocationSize(varTy, true, node.span);
+    }
 
-    bool hasUserMain = false;
-    bool hasTopLevelNonFunction = false;
-    for (const auto& statement : node.statements) {
-        if (auto* functionNode = dynamic_cast<FunctionASTNode*>(statement.get())) {
-            if (functionNode->name == "main") {
-                hasUserMain = true;
+    llvm::Type* llvmTy = resolveLLVMType(varTy);
+    if (!llvmTy || llvmTy->isVoidTy()) {
+        varTy = makeBuiltinTypeInfo("i64");
+        llvmTy = getInt64Type();
+    }
+
+    llvm::Value* allocaPtr = createEntryAlloca(currentFunction, llvmTy, node.name);
+
+    if (node.value) {
+        TypeInfo rhsTy;
+        llvm::Value* rhsVal = generateExpression(node.value.get(), &rhsTy, nullptr, nullptr, &varTy);
+        rhsVal = requireValue(rhsVal, rhsTy, node.value ? node.value->span : node.span);
+
+        if (varTy.isArray && varTy.pointerDepth == 0) {
+            emitArrayCopy(allocaPtr, rhsVal, varTy, &rhsTy, node.span);
+        } else {
+            if (varTy.isPointer() && dynamic_cast<StringASTNode*>(node.value.get())) {
+                reportErrorAt("C002", "Cannot initialize pointer variable '" + node.name + "' with string literal", node.span);
             }
-        } else if (statement &&
-                   !dynamic_cast<StructDeclASTNode*>(statement.get()) &&
-                   !dynamic_cast<UnionDeclASTNode*>(statement.get()) &&
-                   !dynamic_cast<EnumDeclASTNode*>(statement.get()) &&
-                   !dynamic_cast<ImplBlockASTNode*>(statement.get()) &&
-                   !dynamic_cast<ModuleDeclASTNode*>(statement.get()) &&
-                   !dynamic_cast<ImportDeclASTNode*>(statement.get())) {
-            hasTopLevelNonFunction = true;
+            if (varTy.isPointer() && canEscapedLocalPointer(rhsVal, rhsTy)) {
+                reportWarningAt("W006", "Storing local stack address into pointer '" + node.name + "'", node.span);
+                localPointerHolders.insert(allocaPtr->stripPointerCasts());
+            }
+            consumeTempString(rhsVal);
+            llvm::Value* coerced = castValueToType(rhsVal, rhsTy, varTy, node.span);
+            consumeTempString(coerced);
+            builder->CreateStore(coerced, allocaPtr);
+        }
+    } else {
+        if (varTy.isArray && varTy.pointerDepth == 0) {
+            emitZeroArray(allocaPtr, varTy, node.span);
+        } else if (varTy.kind == TypeInfo::Kind::Struct || varTy.kind == TypeInfo::Kind::Union) {
+            emitAggregateZero(allocaPtr, llvmTy, node.span);
+        } else {
+            builder->CreateStore(getDefaultZeroConstant(varTy), allocaPtr);
         }
     }
 
-    if (hasUserMain && hasTopLevelNonFunction) {
-        throw std::runtime_error(
-            "Top-level statements are not allowed when user defines main"
-        );
+    VarBinding vb;
+    vb.pointer = allocaPtr;
+    vb.llvmType = llvmTy;
+    vb.typeInfo = varTy;
+    vb.isMutable = node.isMutable || node.typeSpec.isMutable;
+    vb.isConst = !vb.isMutable;
+    vb.isString = varTy.isStringType();
+    vb.isStackLocal = true;
+    vb.declLine = node.span.isValid() ? node.span.start.line : 1u;
+    vb.declColumn = node.span.isValid() ? node.span.start.column : 1u;
+    vb.declLength = node.name.empty() ? 1u : static_cast<uint32_t>(CodeGenDiag::utf8CodepointCount(node.name));
+    declareVariable(node.name, vb);
+    emitVariableDebugInfo(scopes.back()[node.name], node.name, vb.declLine, vb.declColumn, false, 1);
+}
+
+void CodeGen::visit(ReturnASTNode& node) {
+    if (!requireInsertBlock(node.span, "visit(ReturnASTNode)")) return;
+    auto setDeadAfterReturn = [&]() {
+        if (currentFunction) {
+            llvm::BasicBlock* deadBB = llvm::BasicBlock::Create(context, "ret.dead", currentFunction);
+            builder->SetInsertPoint(deadBB);
+        }
+    };
+
+    if (currentFunctionIsVoid) {
+        if (node.value) {
+            reportErrorAt("C005", "Returning a value from a void function", node.span);
+            generateExpression(node.value.get());
+        }
+        llvm::Type* rt = currentFunction ? currentFunction->getReturnType() : nullptr;
+        if (rt && rt->isIntegerTy()) builder->CreateRet(llvm::ConstantInt::get(rt, 0));
+        else builder->CreateRetVoid();
+        setDeadAfterReturn();
+        return;
     }
 
-    for (const auto& statement : node.statements) {
-        if (auto* modNode = dynamic_cast<ModuleDeclASTNode*>(statement.get())) {
-            modNode->accept(*this);
-        } else if (auto* impNode = dynamic_cast<ImportDeclASTNode*>(statement.get())) {
-            impNode->accept(*this);
-        } else if (auto* structNode = dynamic_cast<StructDeclASTNode*>(statement.get())) {
-            structNode->accept(*this);
-        } else if (auto* unionNode = dynamic_cast<UnionDeclASTNode*>(statement.get())) {
-            unionNode->accept(*this);
-        } else if (auto* enumNode = dynamic_cast<EnumDeclASTNode*>(statement.get())) {
-            enumNode->accept(*this);
+    if (!node.value) {
+        reportErrorAt("C005", "Non-void function must return a value", node.span);
+        builder->CreateRet(getDefaultZeroConstant(currentFunctionReturnType));
+        setDeadAfterReturn();
+        return;
+    }
+
+    TypeInfo retValTy;
+    llvm::Value* retVal = generateExpression(node.value.get(), &retValTy, nullptr, nullptr, &currentFunctionReturnType);
+    retVal = requireValue(retVal, retValTy, node.value ? node.value->span : node.span);
+
+    if (currentFunctionReturnType.isArray && currentFunctionReturnType.pointerDepth == 0) {
+        llvm::Type* expectedArrLLVM = resolveLLVMType(currentFunctionReturnType);
+        TypeInfo nestedSrcTy = realArrayType(retVal, retValTy);
+        areArrayTypesCompatible(currentFunctionReturnType, nestedSrcTy, node.span);
+
+        if (retVal && retVal->getType() == expectedArrLLVM) {
+            builder->CreateRet(retVal);
+            setDeadAfterReturn();
+            return;
+        }
+        if (retVal && retVal->getType()->isPointerTy()) {
+            emitNullCheck(retVal, node.span);
+            llvm::Type* srcArrLLVM = resolveLLVMType(nestedSrcTy);
+            llvm::Type* loadTy = (srcArrLLVM && srcArrLLVM->isArrayTy()) ? srcArrLLVM : expectedArrLLVM;
+            const llvm::DataLayout& dl = module->getDataLayout();
+            if (dl.getTypeAllocSize(loadTy) >= dl.getTypeAllocSize(expectedArrLLVM)) {
+                if (loadTy == expectedArrLLVM) {
+                    llvm::Value* loadedArr = builder->CreateLoad(expectedArrLLVM, retVal, "ret.arr.load");
+                    builder->CreateRet(loadedArr);
+                    setDeadAfterReturn();
+                    return;
+                }
+                llvm::Value* tmpArr = createEntryAlloca(currentFunction, expectedArrLLVM, "ret.nested.arr.tmp");
+                emitAggregateZero(tmpArr, expectedArrLLVM, node.span);
+                emitAggregateCopy(tmpArr, retVal, expectedArrLLVM, node.span);
+                builder->CreateRet(builder->CreateLoad(expectedArrLLVM, tmpArr, "ret.nested.arr.load"));
+                setDeadAfterReturn();
+                return;
+            }
+            reportErrorAt("C011", "Returned array source is smaller than expected return array type", node.span);
+            builder->CreateRet(getDefaultZeroConstant(currentFunctionReturnType));
+            setDeadAfterReturn();
+            return;
+        }
+        builder->CreateRet(castValueToType(retVal, nestedSrcTy, currentFunctionReturnType, node.span));
+        setDeadAfterReturn();
+        return;
+    }
+
+    consumeTempString(retVal);
+    llvm::Value* coerced = castValueToType(retVal, retValTy, currentFunctionReturnType, node.span);
+    consumeTempString(coerced);
+
+    bool escapesLocalPtr = false;
+    if (currentFunctionReturnType.isPointer() || retValTy.isPointer()) {
+        if (canEscapedLocalPointer(retVal, retValTy) || canEscapedLocalPointer(coerced, currentFunctionReturnType)) {
+            escapesLocalPtr = true;
         }
     }
-
-    currentModulePrefix.clear();
-
-    for (const auto& statement : node.statements) {
-        if (auto* modNode = dynamic_cast<ModuleDeclASTNode*>(statement.get())) {
-            modNode->accept(*this);
-        } else if (auto* functionNode = dynamic_cast<FunctionASTNode*>(statement.get())) {
-            predeclareFunction(*functionNode, getFunctionSymbolName(functionNode->name));
-        } else if (auto* implNode = dynamic_cast<ImplBlockASTNode*>(statement.get())) {
-            const std::string target = applyModulePrefix(implNode->targetType);
-            for (const auto& method : implNode->methods) {
-                if (method) {
-                    predeclareFunction(*method, target + "__" + method->name);
+    if (!escapesLocalPtr) {
+        if (auto* retVar = dynamic_cast<VariableASTNode*>(node.value.get())) {
+            if (VarBinding* b = lookupVariable(retVar->name)) {
+                if (b->pointer && localPointerHolders.count(b->pointer->stripPointerCasts()) != 0) {
+                    escapesLocalPtr = true;
                 }
             }
         }
     }
-
-    currentModulePrefix.clear();
-
-    llvm::Function* defaultMainFunction = nullptr;
-    if (!hasUserMain) {
-        llvm::FunctionType* mainType = llvm::FunctionType::get(
-            builder->getInt32Ty(),
-            false
-        );
-        defaultMainFunction = llvm::Function::Create(
-            mainType,
-            llvm::Function::ExternalLinkage,
-            "main",
-            module.get()
-        );
-        llvm::BasicBlock* entryBlock = llvm::BasicBlock::Create(
-            *context,
-            "entry",
-            defaultMainFunction
-        );
-        builder->SetInsertPoint(entryBlock);
-    }
-    initPrintHelpers();
-
-    for (const auto& statement : node.statements) {
-        if (auto* modNode = dynamic_cast<ModuleDeclASTNode*>(statement.get())) {
-            modNode->accept(*this);
-            continue;
-        }
-        if (dynamic_cast<StructDeclASTNode*>(statement.get()) ||
-            dynamic_cast<UnionDeclASTNode*>(statement.get()) ||
-            dynamic_cast<EnumDeclASTNode*>(statement.get())) {
-            continue;
-        }
-        if (auto* functionNode = dynamic_cast<FunctionASTNode*>(statement.get())) {
-            functionNode->accept(*this);
-            continue;
-        }
-        if (auto* implNode = dynamic_cast<ImplBlockASTNode*>(statement.get())) {
-            implNode->accept(*this);
-            continue;
-        }
-        generateStatement(statement.get());
+    if (escapesLocalPtr) {
+        reportErrorAt("C010", "Cannot return pointer to local stack variable", node.span);
     }
 
-    currentModulePrefix.clear();
-
-    if (defaultMainFunction) {
-        llvm::BasicBlock* finalBlock = builder->GetInsertBlock();
-        if (finalBlock && finalBlock->getParent() == defaultMainFunction && !finalBlock->getTerminator()) {
-            builder->CreateRet(builder->getInt32(0));
-        }
-        terminateUnfinishedBlocks(defaultMainFunction);
-    }
-
-    verifyCurrentModule();
+    builder->CreateRet(coerced);
+    setDeadAfterReturn();
 }
 
-void CodeGen::generate(ProgramASTNode* program) {
-    if (!program) {
-        throw std::runtime_error("Program is empty");
+void CodeGen::dumpIR() const {
+    if (module) {
+        module->print(llvm::outs(), nullptr);
     }
-    program->accept(*this);
 }
 
-void CodeGen::printIR() {
-    verifyCurrentModule();
-
-    std::error_code error;
-    llvm::raw_fd_ostream file("output.ll", error);
-    if (error) {
-        throw std::runtime_error("Could not open output.ll: " + error.message());
+bool CodeGen::emitIRToFile(const std::string& filename) {
+    if (!verifyModuleWithDiagnostics("emitIRToFile")) {
+        return false;
     }
-    module->print(file, nullptr);
+    std::error_code ec;
+    llvm::raw_fd_ostream out(filename, ec, llvm::sys::fs::OF_None);
+    if (ec) {
+        reportErrorAt("C000", "Failed to open IR output file '" + filename + "': " + ec.message(), Span{});
+        return false;
+    }
+    module->print(out, nullptr);
+    out.flush();
+    return !out.has_error();
 }
-//me stobx
+
+bool CodeGen::emitObjectToFile(const std::string& filename, const std::string& cpuName) {
+    if (!targetMachine) {
+        configureTarget(!cpuName.empty() ? cpuName : configuredCPU);
+    } else if (!cpuName.empty() && cpuName != configuredCPU) {
+        reportWarningAt("W002", "TargetMachine already initialized with CPU '" + configuredCPU + "'; ignoring '" + cpuName + "'", Span{});
+    }
+    if (!targetMachine) {
+        reportErrorAt("C000", "Cannot emit object file: TargetMachine is not initialized", Span{});
+        return false;
+    }
+    if (!verifyModuleWithDiagnostics("emitObjectToFile")) {
+        return false;
+    }
+
+    std::error_code ec;
+    llvm::raw_fd_ostream dest(filename, ec, llvm::sys::fs::OF_None);
+    if (ec) {
+        reportErrorAt("C000", "Failed to open object file '" + filename + "': " + ec.message(), Span{});
+        return false;
+    }
+
+    llvm::legacy::PassManager pass;
+    if (targetMachine->addPassesToEmitFile(pass, dest, nullptr, llvm::CodeGenFileType::ObjectFile)) {
+        reportErrorAt("C000", "TargetMachine does not support emitting ObjectFile for this target", Span{});
+        return false;
+    }
+    pass.run(*module);
+    dest.flush();
+    return !dest.has_error();
+}
+
+bool CodeGen::runOptimizationPipeline(unsigned optLevel) {
+    if (!module || hasErrors()) {
+        return false;
+    }
+    if (optLevel > 3) optLevel = 3;
+
+    llvm::OptimizationLevel llOpt = llvm::OptimizationLevel::O0;
+    if (optLevel == 1) llOpt = llvm::OptimizationLevel::O1;
+    else if (optLevel == 2) llOpt = llvm::OptimizationLevel::O2;
+    else if (optLevel == 3) llOpt = llvm::OptimizationLevel::O3;
+
+    llvm::PassBuilder pb(targetMachine.get());
+    llvm::LoopAnalysisManager lam;
+    llvm::FunctionAnalysisManager fam;
+    llvm::CGSCCAnalysisManager cgam;
+    llvm::ModuleAnalysisManager mam;
+
+    pb.registerModuleAnalyses(mam);
+    pb.registerCGSCCAnalyses(cgam);
+    pb.registerFunctionAnalyses(fam);
+    pb.registerLoopAnalyses(lam);
+    pb.crossRegisterProxies(lam, fam, cgam, mam);
+
+    llvm::ModulePassManager mpm = pb.buildPerModuleDefaultPipeline(llOpt);
+    mpm.run(*module, mam);
+    return verifyModuleWithDiagnostics("runOptimizationPipeline");
+}

@@ -123,12 +123,14 @@ struct TypeSpec {
     TypeSpec& operator=(TypeSpec&&) noexcept = default;
 };
 
+
 enum class NodeKind {
     Number,
     String,
     CharLiteral,
     BoolLiteral,
     NullLiteral,
+    StructLiteral,
     Variable,
     ScopeResolution,
     FieldAccess,
@@ -229,6 +231,33 @@ public:
     NullLiteralASTNode() = default;
 
     NodeKind kind() const noexcept override { return NodeKind::NullLiteral; }
+    void accept(ASTVisitor& visitor) override;
+};
+
+
+
+struct StructLiteralField {
+    std::string name;
+    std::unique_ptr<ASTNode> value;
+    Span span;
+};
+
+class StructLiteralASTNode : public ASTNode {
+public:
+    std::string typeName;
+    std::vector<TypeSpec> genericArgs;
+    std::vector<StructLiteralField> fields;
+
+    StructLiteralASTNode(
+        std::string typeName,
+        std::vector<TypeSpec> genericArgs,
+        std::vector<StructLiteralField> fields
+    )
+        : typeName(std::move(typeName)),
+          genericArgs(std::move(genericArgs)),
+          fields(std::move(fields)) {}
+
+    NodeKind kind() const noexcept override { return NodeKind::StructLiteral; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -817,6 +846,7 @@ public:
     virtual ~ASTVisitor() = default;
 
     virtual void visit(NumberASTNode& node) = 0;
+        virtual void visit(StructLiteralASTNode& node) = 0;
     virtual void visit(StringASTNode& node) = 0;
     virtual void visit(CharLiteralASTNode& node) = 0;
     virtual void visit(BoolLiteralASTNode& node) = 0;
@@ -1095,6 +1125,14 @@ private:
     std::unique_ptr<ASTNode> parseImplBlock();
     std::unique_ptr<ASTNode> parseExternFunction();
     std::unique_ptr<ASTNode> parseMatchStatement();
+    
+        bool canStartStructLiteral() const;
+    std::unique_ptr<ASTNode> parseStructLiteral(
+        std::string typeName,
+        std::vector<TypeSpec> genericArgs,
+        const Token& startTok
+    );
+
     std::unique_ptr<ASTNode> parseIfStatement();
     std::unique_ptr<ASTNode> parsePrintStatement();
     std::unique_ptr<ASTNode> parseIdentifierStatement();

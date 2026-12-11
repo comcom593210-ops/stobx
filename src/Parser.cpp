@@ -139,6 +139,7 @@ void StringASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void CharLiteralASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void BoolLiteralASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void NullLiteralASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
+void StructLiteralASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void VariableASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void ScopeResolutionASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void FieldAccessASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
@@ -1335,7 +1336,9 @@ std::unique_ptr<ASTNode> Parser::parsePrimary() {
         node->span = tokenSpan(tok);
         return node;
     }
-
+if (current.type == TokenType::MATCH) {
+return parseMatchStatement();
+}
     if (match(TokenType::SIZEOF)) {
         const Token sizeofTok = previousToken();
         consumeOpeningParenthesis();
@@ -1400,6 +1403,10 @@ std::unique_ptr<ASTNode> Parser::parsePrimary() {
                 std::move(leadingGenerics),
                 std::move(calleeNode)
             );
+        }
+
+        if (canStartStructLiteral()) {
+            return parseStructLiteral(std::move(name), std::move(leadingGenerics), identTok);
         }
 
         auto node = std::make_unique<VariableASTNode>(std::move(name));
@@ -2014,6 +2021,69 @@ std::unique_ptr<ASTNode> Parser::parseExternFunction() {
         fn->span = Span::merge(tokenSpan(kwTok), fn->span);
     }
     return fn;
+}
+bool Parser::canStartStructLiteral() const {
+    if (peek().type != TokenType::LBRACE) {
+        return false;
+    }
+    const TokenType next1 = peek(1).type;
+    if (next1 == TokenType::RBRACE) {
+        return true;
+    }
+    return next1 == TokenType::IDENTIFIER && peek(2).type == TokenType::COLON;
+}
+
+std::unique_ptr<ASTNode> Parser::parseStructLiteral(
+    std::string typeName,
+    std::vector<TypeSpec> genericArgs,
+    const Token& startTok
+) {
+    const Token openBrace = consume(TokenType::LBRACE, "Expected '{' to start struct literal");
+    std::vector<StructLiteralField> fields;
+
+    while (!match(TokenType::RBRACE)) {
+        const Token cur = peek();
+        if (cur.type == TokenType::END_OF_FILE) {
+            addError(openBrace.line, "Expected '}' to close struct literal", &openBrace);
+            break;
+        }
+        const Token fieldTok = consume(TokenType::IDENTIFIER, "Expected field name in struct literal");
+        if (fieldTok.length == 0) {
+            recoverToStatementEnd();
+            break;
+        }
+        consume(TokenType::COLON, "Expected ':' after field name in struct literal");
+        auto valExpr = parseExpression();
+        const Span fSpan = valExpr
+            ? Span::merge(tokenSpan(fieldTok), valExpr->span)
+            : tokenSpan(fieldTok);
+        fields.push_back(StructLiteralField{
+            std::string(lexeme(fieldTok)),
+            std::move(valExpr),
+            fSpan
+        });
+        if (match(TokenType::COMMA)) {
+            if (peek().type == TokenType::RBRACE) {
+                advance();
+                break;
+            }
+            continue;
+        }
+        if (peek().type != TokenType::RBRACE) {
+            const Token errTok = peek();
+            addError(errTok.line, "Expected ',' or '}' in struct literal", &errTok);
+            break;
+        }
+    }
+
+    const Token endTok = previousToken();
+    auto node = std::make_unique<StructLiteralASTNode>(
+        std::move(typeName),
+        std::move(genericArgs),
+        std::move(fields)
+    );
+    node->span = Span::merge(tokenSpan(startTok), tokenSpan(endTok));
+    return node;
 }
 
 std::unique_ptr<ASTNode> Parser::parseMatchStatement() {

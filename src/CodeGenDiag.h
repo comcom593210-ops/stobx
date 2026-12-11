@@ -1,11 +1,12 @@
-#ifndef CODEGENDIAG_H
-#define CODEGENDIAG_H
+#ifndef STOBX_CODEGEN_DIAG_H
+#define STOBX_CODEGEN_DIAG_H
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string>
-#include <string_view>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace stobx {
@@ -13,288 +14,258 @@ namespace stobx {
 enum class CodeGenSeverity {
     Error,
     Warning,
-    Note
+    Note,
+    Help
 };
 
-enum class FixApplicability {
-    Safe,
-    MaybeIncorrect,
-    HasPlaceholders
-};
-
-enum class HabitDomain {
-    Type,
-    Value,
-    Function
-};
-
-using ReanalyzeFn = std::function<std::size_t(const std::string& patchedSource)>;
-using DiagnoseFn = std::function<std::vector<struct CodeGenDiagnostic>(const std::string& patchedSource)>;
-
-struct DiagSecondaryLabel {
+struct FixItHint {
     std::string filePath;
     uint32_t line = 1;
     uint32_t column = 1;
-    uint32_t length = 1;
-    std::string label;
-};
-
-struct DiagFixIt {
-    std::string filePath;
-    uint32_t line = 1;
-    uint32_t column = 1;
-    uint32_t length = 1;
+    uint32_t length = 0; // Measured in Unicode codepoints
     std::string replacement;
-    FixApplicability applicability = FixApplicability::Safe;
-    bool verified = false;
-    bool hasImpactMeasured = false;
-    std::size_t errorsBefore = 0;
-    std::size_t errorsAfter = 0;
+    std::string description;
+    bool safeAutoApply = false;
 };
 
-struct DryRunResult {
-    bool applied = false;
-    std::string patchedSource;
-    std::size_t errorsBefore = 0;
-    std::size_t errorsAfter = 0;
-    std::size_t introducedErrors = 0;
-    std::size_t resolvedErrors = 0;
+struct CodeGenSecondaryLabel {
+    std::string filePath;
+    uint32_t line = 1;
+    uint32_t column = 1;
+    uint32_t length = 1;
+    std::string message;
+};
+
+struct TraceStep {
+    std::string stage;
+    std::string detail;
+    std::string filePath;
+    uint32_t line = 0;
+    uint32_t column = 0;
 };
 
 struct CodeGenDiagnostic {
     std::string code;
+    std::string stage = "codegen";
     std::string message;
     std::string filePath;
     uint32_t line = 1;
     uint32_t column = 1;
     uint32_t length = 1;
     CodeGenSeverity severity = CodeGenSeverity::Error;
-
-    std::string sourceLine;
-    std::string prevLine;
-    std::string nextLine;
-
     std::string suggestion;
-    std::string previewBefore;
-    std::string previewAfter;
-    std::string trace;
     std::string note;
     std::string help;
-    std::string whyChain;
-    std::string counterexample;
-
+    std::string sourceLine;
+    std::string sourceText;
     std::string rootCauseSymbol;
-    bool fromPoisonType = false;
+    std::string fromPoisonType;
+    std::string counterexample;
+    std::vector<FixItHint> fixIts;
+    std::vector<CodeGenSecondaryLabel> secondaryLabels;
+    std::vector<TraceStep> trace;
+};
 
-    std::vector<DiagSecondaryLabel> secondaryLabels;
-    std::vector<DiagFixIt> fixIts;
+struct FixItVerifyResult {
+    bool applied = false;
+    bool reducedDiagnosticCount = false;
+    bool introducedNewErrors = false;
+    std::size_t beforeErrors = 0;
+    std::size_t afterErrors = 0;
+    std::string patchedSource;
+    std::string summary;
 };
 
 class CodeGenDiag {
 public:
-    static std::string errorUrl(std::string_view code);
-    static std::string explainCode(std::string_view code);
+    using DiagnosticRevalidator = std::function<std::vector<CodeGenDiagnostic>(const std::string& sourceText)>;
 
-    static const std::vector<std::string>& builtinKeywords() noexcept;
-    static const std::vector<std::string>& builtinPrimitiveTypes() noexcept;
-    static const std::vector<std::string>& builtinValueKeywords() noexcept;
+    static std::string severityLabel(CodeGenSeverity sev);
+    static std::string severityColor(CodeGenSeverity sev);
+    static std::string explainCode(const std::string& code);
+    static std::string docUrlForCode(const std::string& code);
 
-    static bool isPoisonType(std::string_view typeName) noexcept;
-    static std::size_t utf8Length(std::string_view text) noexcept;
-    static std::string suggestStobxOperator(std::string_view op) noexcept;
-    static std::string rewriteOperator(std::string_view op, std::string_view exprText);
-    static std::string suggestCrossLanguageHabit(std::string_view tokenOrExpr, HabitDomain domain) noexcept;
-    static std::string formatTypeDiff(std::string_view expectedType, std::string_view actualType);
+    static std::size_t utf8CodepointCount(const std::string& s);
+    static std::size_t utf8CodepointToByteOffset(const std::string& s, std::size_t cpIndex);
+    static std::string sanitizeUtf8ForDisplay(const std::string& s);
 
-    static std::string traceConstantZeroDivisor(std::string_view exprText);
-    static std::string traceLiteralRangeAndType(std::string_view rawLiteral, std::string_view targetType = {});
+    static std::string extractLineFromSource(const std::string& sourceText, uint32_t targetLine);
+    static void populateContextLines(CodeGenDiagnostic& diag, const std::string& sourceText = {});
+    static void finalizeDefaults(CodeGenDiagnostic& diag, const std::string& sourceText = {});
 
-    static DryRunResult dryRunPatch(
-        std::string_view source,
-        const DiagFixIt& fixIt,
-        const DiagnoseFn& diagnose
-    );
-
-    static void verifyFixIts(
-        std::string_view sourcePath,
-        std::string_view source,
-        std::vector<CodeGenDiagnostic>& diags,
-        const ReanalyzeFn& reanalyze
-    );
-
-    static void verifyFixItsWithDiagnostics(
-        std::string_view sourcePath,
-        std::string_view source,
-        std::vector<CodeGenDiagnostic>& diags,
-        const DiagnoseFn& diagnose
+    static CodeGenDiagnostic makeStageDiagnostic(
+        const std::string& code,
+        const std::string& stage,
+        const std::string& message,
+        const std::string& filePath,
+        uint32_t line,
+        uint32_t column,
+        uint32_t length = 1,
+        CodeGenSeverity severity = CodeGenSeverity::Error,
+        const std::string& suggestion = {},
+        const std::string& note = {},
+        const std::string& help = {},
+        const std::string& sourceText = {}
     );
 
     static CodeGenDiagnostic makeUndefinedVariable(
-        std::string_view filePath,
-        std::string_view varName,
-        const std::vector<std::string>& candidates = {},
+        const std::string& filePath,
+        const std::string& name,
+        const std::vector<std::string>& candidates,
         uint32_t line = 1,
         uint32_t column = 1,
-        std::string_view sourceOrLine = {}
-    );
-
-    static CodeGenDiagnostic makeAssignToConst(
-        std::string_view filePath,
-        std::string_view varName,
-        uint32_t line = 1,
-        uint32_t column = 1,
-        std::string_view sourceOrLine = {},
-        uint32_t declLine = 0,
-        uint32_t declColumn = 0,
-        uint32_t declLength = 0
+        const std::string& sourceText = {},
+        bool allowAutoFixIt = false
     );
 
     static CodeGenDiagnostic makeUndefinedFunction(
-        std::string_view filePath,
-        std::string_view fnName,
-        const std::vector<std::string>& candidates = {},
+        const std::string& filePath,
+        const std::string& name,
+        const std::vector<std::string>& candidates,
         uint32_t line = 1,
         uint32_t column = 1,
-        std::string_view sourceOrLine = {}
+        const std::string& sourceText = {},
+        bool allowAutoFixIt = false
     );
 
-    static CodeGenDiagnostic makeArgCountMismatch(
-        std::string_view filePath,
-        std::string_view fnName,
+    static CodeGenDiagnostic makeTypeMismatch(
+        const std::string& filePath,
+        const std::string& expected,
+        const std::string& actual,
+        uint32_t line = 1,
+        uint32_t column = 1,
+        const std::string& sourceText = {},
+        uint32_t length = 1,
+        const std::string& note = {}
+    );
+
+    static CodeGenDiagnostic makeArgumentCountMismatch(
+        const std::string& filePath,
+        const std::string& fnName,
         std::size_t expected,
-        std::size_t got,
+        std::size_t actual,
+        bool isVariadic = false,
         uint32_t line = 1,
         uint32_t column = 1,
-        std::string_view sourceOrLine = {},
-        uint32_t fnDeclLine = 0,
-        uint32_t fnDeclColumn = 0
+        const std::string& sourceText = {},
+        uint32_t length = 1
     );
 
-    // Note: `column` should point to the start of `exprText` (not the operator or cast target).
-    static CodeGenDiagnostic makeIncompatibleCast(
-        std::string_view filePath,
-        std::string_view fromType,
-        std::string_view toType,
-        std::string_view exprText = {},
+    static CodeGenDiagnostic makeAssignToConst(
+        const std::string& filePath,
+        const std::string& name,
         uint32_t line = 1,
         uint32_t column = 1,
-        std::string_view sourceOrLine = {}
-    );
-
-    static CodeGenDiagnostic makeUnknownType(
-        std::string_view filePath,
-        std::string_view typeName,
-        const std::vector<std::string>& candidates = {},
-        uint32_t line = 1,
-        uint32_t column = 1,
-        std::string_view sourceOrLine = {}
+        uint32_t length = 1,
+        const std::string& sourceText = {},
+        bool hasLetKeyword = false
     );
 
     static CodeGenDiagnostic makeInvalidFieldAccess(
-        std::string_view filePath,
-        std::string_view structName,
-        std::string_view fieldName,
-        const std::vector<std::string>& availableFields = {},
+        const std::string& filePath,
+        const std::string& structName,
+        const std::string& fieldName,
+        const std::vector<std::string>& availableFields,
         uint32_t line = 1,
         uint32_t column = 1,
-        std::string_view sourceOrLine = {}
+        const std::string& sourceText = {},
+        uint32_t length = 1
     );
 
-    static CodeGenDiagnostic makeLoopControlOutsideLoop(
-        std::string_view filePath,
-        std::string_view keyword,
-        uint32_t line = 1,
-        uint32_t column = 1,
-        std::string_view sourceOrLine = {}
-    );
-
-    static CodeGenDiagnostic makeMissingReturnPaths(
-        std::string_view filePath,
-        std::string_view fnName,
-        std::string_view returnType,
-        uint32_t line = 1,
-        uint32_t column = 1,
-        std::string_view sourceOrLine = {},
-        std::string_view cfgCounterexample = {}
-    );
-
-    // Note: `column` should point to the start of `condText` (not the enclosing keyword).
-    static CodeGenDiagnostic makeNonBoolCondition(
-        std::string_view filePath,
-        std::string_view constructName,
-        std::string_view actualType,
-        std::string_view condText = {},
-        uint32_t line = 1,
-        uint32_t column = 1,
-        std::string_view sourceOrLine = {}
-    );
-
-    static CodeGenDiagnostic makeInvalidLiteral(
-        std::string_view filePath,
-        std::string_view literalKindLabel,
-        std::string_view rawLiteral,
-        uint32_t line = 1,
-        uint32_t column = 1,
-        std::string_view sourceOrLine = {},
-        std::string_view targetType = {}
-    );
-
-    // Note: `column` should point to the start of `exprText` (not the operator).
     static CodeGenDiagnostic makeUnsupportedOperator(
-        std::string_view filePath,
-        std::string_view op,
-        std::string_view contextType,
-        std::string_view exprText = {},
+        const std::string& filePath,
+        const std::string& op,
+        const std::string& lhsType,
+        const std::string& rhsType = {},
         uint32_t line = 1,
         uint32_t column = 1,
-        std::string_view sourceOrLine = {}
+        const std::string& exprText = {},
+        const std::string& sourceText = {},
+        uint32_t length = 1
     );
 
-    static CodeGenDiagnostic makeDuplicateSymbol(
-        std::string_view filePath,
-        std::string_view symbolKind,
-        std::string_view symbolName,
+    static CodeGenDiagnostic makeDivisionByZero(
+        const std::string& filePath,
         uint32_t line = 1,
         uint32_t column = 1,
-        std::string_view sourceOrLine = {},
-        uint32_t firstDeclLine = 0,
-        uint32_t firstDeclColumn = 0
+        const std::string& sourceText = {},
+        uint32_t length = 1
     );
 
-    static CodeGenDiagnostic makeDivideByZero(
-        std::string_view filePath,
-        std::string_view op,
-        std::string_view exprText = {},
+    static CodeGenDiagnostic makeNonExhaustiveMatch(
+        const std::string& filePath,
+        const std::string& scrutineeType,
+        const std::string& missingCase = {},
         uint32_t line = 1,
         uint32_t column = 1,
-        std::string_view sourceOrLine = {},
-        std::string_view divisorWitness = {}
+        const std::string& sourceText = {},
+        uint32_t length = 1
     );
 
-    static std::string format(const CodeGenDiagnostic& diag, bool useColor = false);
+    static CodeGenDiagnostic makeCyclicAlias(
+        const std::string& filePath,
+        const std::string& aliasName,
+        uint32_t line = 1,
+        uint32_t column = 1,
+        const std::string& sourceText = {},
+        uint32_t length = 1
+    );
+
+    static CodeGenDiagnostic makeBadMainSignature(
+        const std::string& filePath,
+        const std::string& reason,
+        uint32_t line = 1,
+        uint32_t column = 1,
+        const std::string& sourceText = {},
+        uint32_t length = 1
+    );
+
+    static std::string format(
+        const CodeGenDiagnostic& diag,
+        bool useColor = false,
+        bool showExplanations = false,
+        const std::string& sourceText = {}
+    );
+
     static std::string formatAll(
         const std::vector<CodeGenDiagnostic>& diags,
         bool useColor = false,
-        bool includePoisonDiagnostics = false
+        bool showExplanations = false,
+        const std::string& sourceText = {},
+        std::size_t maxErrorsShown = 100
     );
+
+    static std::string toJson(const CodeGenDiagnostic& diag);
     static std::string toJson(const std::vector<CodeGenDiagnostic>& diags);
 
-private:
-    static std::size_t editDistance(std::string_view a, std::string_view b);
-    static std::string findClosestMatch(std::string_view target, const std::vector<std::string>& candidates);
-    static std::vector<std::string> mergeWithPool(
-        const std::vector<std::string>& primary,
-        const std::vector<std::string>& fallbackPool
+    static bool applyFixItToSource(
+        const std::string& source,
+        const FixItHint& hint,
+        std::string& outPatched,
+        std::string* outError = nullptr
     );
-    static std::string extractLineFromSource(std::string_view source, uint32_t targetLine);
-    static std::string expandTabs(std::string_view lineText, std::size_t tabWidth = 4);
-    static void populateContextLines(CodeGenDiagnostic& d, std::string_view sourceOrLine);
-    static std::size_t displayColumnIndex(std::string_view lineText, uint32_t column1Based, std::size_t tabWidth = 4);
-    static bool applyFixItToSource(std::string_view source, const DiagFixIt& fixIt, std::string& outPatched);
-    static std::string escapeInlinePreview(std::string_view text);
-    static const char* severityLabel(CodeGenSeverity sev) noexcept;
-    static const char* applicabilityLabel(FixApplicability app) noexcept;
-    static void finalizeDefaults(CodeGenDiagnostic& d);
+
+    static FixItVerifyResult verifyFixItWithDiagnostics(
+        const std::string& source,
+        const FixItHint& hint,
+        const std::vector<CodeGenDiagnostic>& currentDiagnostics,
+        const DiagnosticRevalidator& revalidator
+    );
+
+    static std::vector<FixItVerifyResult> verifyAllFixItsWithDiagnostics(
+        const std::string& source,
+        const std::vector<CodeGenDiagnostic>& diagnostics,
+        const DiagnosticRevalidator& revalidator,
+        std::size_t maxFixItsToCheck = 32
+    );
+
+private:
+    static std::size_t boundedEditDistance(const std::string& a, const std::string& b, std::size_t maxDist = 4);
+    static std::string findClosestMatch(const std::string& target, const std::vector<std::string>& candidates);
+    static std::string jsonEscape(const std::string& s);
+    static std::string rewriteOperator(const std::string& exprText, const std::string& op);
+    static std::string suggestStobxOperator(const std::string& op);
+    static std::size_t countErrors(const std::vector<CodeGenDiagnostic>& diags);
 };
 
 } // namespace stobx

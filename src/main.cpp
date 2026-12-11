@@ -5,6 +5,7 @@
 #include "Lexer.h"
 #include "Parser.h"
 #include "SP.h"
+#include "SemanticAnalyzer.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -13,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -181,23 +183,23 @@ int main(int argc, char* argv[]) {
             return 1;
         }
 
-        Parser parser(tokens, sourceCode, opts.inputPath);
-        auto ast = parser.parse();
+        auto parser = std::make_unique<Parser>(tokens, sourceCode, opts.inputPath);
+        auto ast = parser->parse();
 
-        if (hasParserErrors(parser)) {
-            printParserErrors(parser);
+        if (hasParserErrors(*parser)) {
+            printParserErrors(*parser);
         }
 
         bool anyFileModified = false;
 
-        if (!parser.getDiagnostics().empty() && !opts.skipCorrectionPrompt && !skipPromptThisRun) {
+        if (!parser->getDiagnostics().empty() && !opts.skipCorrectionPrompt && !skipPromptThisRun) {
             DiagnosticUI ui;
             CorrectionEngine correctionEngine;
 
             std::string currentSourceCode = sourceCode;
             std::ptrdiff_t offsetAdjustment = 0;
 
-            for (const auto& diagnostic : parser.getDiagnostics()) {
+            for (const auto& diagnostic : parser->getDiagnostics()) {
                 ui.showDiagnostic(diagnostic);
 
                 const std::string correction =
@@ -246,18 +248,32 @@ int main(int argc, char* argv[]) {
                 if (updatedLexer.hasErrors()) {
                     return 1;
                 }
-                Parser updatedParser(tokens, sourceCode, opts.inputPath);
+                auto updatedParser = std::make_unique<Parser>(tokens, sourceCode, opts.inputPath);
 
-                ast = updatedParser.parse();
+                ast = updatedParser->parse();
                 parser = std::move(updatedParser);
             }
         }
 
-        if (hasParserErrors(parser)) {
+        if (hasParserErrors(*parser)) {
             if (anyFileModified) {
-                printParserErrors(parser);
+                printParserErrors(*parser);
             }
             return 1;
+        }
+
+        SemanticAnalyzer semanticAnalyzer;
+        semanticAnalyzer.analyze(ast.get(), opts.inputPath, sourceCode);
+        if (semanticAnalyzer.hasErrors()) {
+            for (const auto& err : semanticAnalyzer.getErrors()) {
+                std::cerr << err << "\n";
+            }
+            return 1;
+        }
+        if (semanticAnalyzer.hasWarnings()) {
+            for (const auto& err : semanticAnalyzer.getErrors()) {
+                std::cerr << err << "\n";
+            }
         }
 
         const std::filesystem::path inputFsPath(opts.inputPath);
@@ -292,31 +308,31 @@ int main(int argc, char* argv[]) {
             );
         }
 
-        const std::filesystem::path defaultLlPath("output.ll");
-        if (std::filesystem::exists(defaultLlPath, fsErr) && defaultLlPath != targetLlPath) {
-            std::filesystem::remove(defaultLlPath, fsErr);
+        if (std::filesystem::exists(targetLlPath, fsErr)) {
             std::filesystem::remove(targetLlPath, fsErr);
         }
 
         CodeGen codegen;
-        codegen.setSourceContext(opts.inputPath, sourceCode);
         try {
-            codegen.generate(ast.get());
-            codegen.printIR();
+            codegen.generate(ast.get(), opts.inputPath, sourceCode);
+            if (codegen.hasErrors()) {
+                std::cerr << codegen.getFormattedDiagnostics();
+                return 1;
+            }
+            if (!codegen.emitIRToFile(targetLlPath.string())) {
+                if (!codegen.getDiagnostics().empty()) {
+                    std::cerr << codegen.getFormattedDiagnostics();
+                }
+                return 1;
+            }
+            if (!codegen.getDiagnostics().empty()) {
+                std::cerr << codegen.getFormattedDiagnostics();
+            }
         } catch (...) {
-            if (!codegen.diagnostics().empty()) {
-                std::cerr << codegen.formatDiagnostics();
+            if (!codegen.getDiagnostics().empty()) {
+                std::cerr << codegen.getFormattedDiagnostics();
             }
             throw;
-        }
-
-        if (std::filesystem::exists(defaultLlPath, fsErr) && defaultLlPath != targetLlPath) {
-            std::filesystem::rename(defaultLlPath, targetLlPath, fsErr);
-            if (fsErr) {
-                throw std::runtime_error(
-                    "Failed to move generated IR to: " + targetLlPath.string()
-                );
-            }
         }
 
         if (!std::filesystem::exists(targetLlPath, fsErr)) {
@@ -358,7 +374,6 @@ int main(int argc, char* argv[]) {
         std::cerr << "Error: " << e.what() << "\n";
         return 1;
     }
-
+// 2026/10/5
     return 0;
 }
-// STOPX

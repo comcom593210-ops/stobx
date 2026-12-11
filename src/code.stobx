@@ -1,7 +1,0 @@
-type Age = u32;
-
-do main() -> u32 {
-    let age: Age = 18;
-    pri(age);
-    return 0;
-}
