@@ -140,6 +140,7 @@ void CharLiteralASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void BoolLiteralASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void NullLiteralASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void StructLiteralASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
+void ArrayLiteralASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void VariableASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void ScopeResolutionASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void FieldAccessASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
@@ -1413,6 +1414,9 @@ return parseMatchStatement();
         node->span = tokenSpan(identTok);
         return node;
     }
+    if (current.type == TokenType::LBRACKET) {
+        return parseArrayLiteral();
+    }
 
     if (current.type == TokenType::AT || lexeme(current) == "@") {
         advance();
@@ -2031,6 +2035,25 @@ bool Parser::canStartStructLiteral() const {
         return true;
     }
     return next1 == TokenType::IDENTIFIER && peek(2).type == TokenType::COLON;
+}
+std::unique_ptr<ASTNode> Parser::parseArrayLiteral() {
+    const Token openBracket = consume(TokenType::LBRACKET, "Expected '[' to start array literal");
+    std::vector<std::unique_ptr<ASTNode>> elements;
+    while (!match(TokenType::RBRACKET)) {
+        const Token cur = peek();
+        if (cur.type == TokenType::END_OF_FILE) {
+            addError(openBracket.line, "Expected ']' to close array literal", &openBracket);
+            break;
+        }
+        elements.push_back(parseExpression());
+        if (!match(TokenType::COMMA)) {
+            consume(TokenType::RBRACKET, "Expected ']' or ',' in array literal");
+            break;
+        }
+    }
+    auto node = std::make_unique<ArrayLiteralASTNode>(std::move(elements));
+    node->span = tokenSpan(openBracket);
+    return node;
 }
 
 std::unique_ptr<ASTNode> Parser::parseStructLiteral(

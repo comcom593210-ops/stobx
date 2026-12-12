@@ -1734,12 +1734,23 @@ CodeGen::TypeInfo CodeGen::resolveTypeSpec(const TypeSpec& spec, const std::stri
             base = gIt->second;
             if (expanded.isMutable) base.isMutable = true;
         } else {
+                    if (chosen == "List") {
+            TypeInfo elem = !expanded.genericArgs.empty()
+                ? resolveTypeSpec(expanded.genericArgs[0], "i64", span, depth + 1)
+                : makeBuiltinTypeInfo("i64", span);
+            base.kind = TypeInfo::Kind::List;
+            base.name = "List<" + elem.toString() + ">";
+            base.isMutable = expanded.isMutable;
+            base.elementType = std::make_shared<TypeInfo>(std::move(elem));
+            base.id = assignTypeId(base);
+        } else {
+
             base = makeBuiltinTypeInfo(chosen, span);
             base.isMutable = expanded.isMutable;
         }
 
     }
-
+    }
     for (int i = 0; i < expanded.pointerDepth; ++i) {
         base = base.pointerTo(expanded.isMutable);
         base.id = assignTypeId(base);
@@ -1781,7 +1792,11 @@ llvm::Type* CodeGen::resolveLLVMType(const TypeInfo& info) {
         case TypeInfo::Kind::Pointer:
         case TypeInfo::Kind::Function:
             return getPtrType();
-        case TypeInfo::Kind::Enum:
+               case TypeInfo::Kind::Enum:
+            return getInt32Type();
+        case TypeInfo::Kind::List:
+            return llvm::StructType::get(context, {getPtrType(), getInt64Type(), getInt64Type()});
+
             return getInt32Type();
         case TypeInfo::Kind::Struct:
         case TypeInfo::Kind::Union: {
@@ -4373,6 +4388,63 @@ void CodeGen::visit(NullLiteralASTNode& node) {
     lastValueIsLValue = false;
     lastValueIsMutable = false;
 }
+void CodeGen::visit(ArrayLiteralASTNode& node) {
+    if (!requireInsertBlock(node.span, "visit(ArrayLiteralASTNode)")) return;
+    if (node.elements.empty()) {
+        reportErrorAt("C011", "Empty array literal is not supported", node.span);
+        lastTypeInfo = makeBuiltinTypeInfo("i64", node.span);
+        lastValue = getDefaultZeroConstant(lastTypeInfo);
+        lastValueIsPointer = false;
+        lastValueIsLValue = false;
+        lastValueIsMutable = false;
+        return;
+    }
+
+    const TypeInfo* expElemPtr =
+        (activeExpectedType && activeExpectedType->isArray && activeExpectedType->elementType)
+            ? activeExpectedType->elementType.get()
+            : nullptr;
+
+    TypeInfo elemTy;
+    std::vector<llvm::Value*> elemVals;
+    elemVals.reserve(node.elements.size());
+
+    for (std::size_t i = 0; i < node.elements.size(); ++i) {
+        TypeInfo curTy;
+        const TypeInfo* hint = expElemPtr ? expElemPtr : (i > 0 ? &elemTy : nullptr);
+        llvm::Value* v = generateExpression(node.elements[i].get(), &curTy, nullptr, nullptr, hint);
+        const Span eSpan = node.elements[i] ? node.elements[i]->span : node.span;
+        v = requireValue(v, curTy, eSpan);
+        if (i == 0) {
+            elemTy = expElemPtr ? *expElemPtr : curTy;
+        }
+        v = castValueToType(v, curTy, elemTy, eSpan, false);
+        elemVals.push_back(v);
+    }
+
+    TypeInfo arrTy;
+    arrTy.kind = TypeInfo::Kind::Array;
+    arrTy.name = elemTy.toString();
+    arrTy.isArray = true;
+    arrTy.hasArraySize = true;
+    arrTy.arraySize = node.elements.size();
+    arrTy.elementType = std::make_shared<TypeInfo>(elemTy);
+    arrTy.id = assignTypeId(arrTy);
+
+    llvm::Type* llvmArrTy = resolveLLVMType(arrTy);
+    llvm::Value* tmp = createEntryAlloca(currentFunction, llvmArrTy, "arr.lit.tmp");
+    for (std::size_t i = 0; i < elemVals.size(); ++i) {
+        llvm::Value* idx = llvm::ConstantInt::get(getIntPtrType(), i);
+        llvm::Value* gep = builder->CreateGEP(llvmArrTy, tmp, {llvm::ConstantInt::get(getIntPtrType(), 0), idx}, "arr.lit.elem");
+        builder->CreateStore(elemVals[i], gep);
+    }
+
+    lastTypeInfo = arrTy;
+    lastValue = tmp;
+    lastValueIsPointer = false;
+    lastValueIsLValue = true;
+    lastValueIsMutable = false;
+}
 
 
 void CodeGen::visit(StructLiteralASTNode& node) {
@@ -4625,6 +4697,32 @@ void CodeGen::visit(IndexASTNode& node) {
         lastValueIsMutable = false;
         return;
     }
+    if (baseTy.isListType() && baseTy.elementType) {
+        llvm::StructType* listStructTy = llvm::StructType::get(
+            context, {getPtrType(), getInt64Type(), getInt64Type()}
+        );
+        llvm::Value* listPtr = baseVal;
+        if (!listPtr->getType()->isPointerTy()) {
+
+
+            llvm::Value* tmp = createEntryAlloca(currentFunction, listStructTy, "list.tmp");
+            if (baseVal) builder->CreateStore(baseVal, tmp);
+            listPtr = tmp;
+        }
+        llvm::Value* dataPtrField = builder->CreateStructGEP(listStructTy, listPtr, 0, "list.data.ptr");
+        llvm::Value* dataPtr = builder->CreateLoad(getPtrType(), dataPtrField, "list.data");
+        TypeInfo elemTy = *baseTy.elementType;
+        llvm::Type* llvmElemTy = resolveLLVMType(elemTy);
+        if (!llvmElemTy || llvmElemTy->isVoidTy()) llvmElemTy = getInt8Type();
+        llvm::Value* elemPtr = builder->CreateGEP(llvmElemTy, dataPtr, {idxVal}, "list.elem.ptr");
+        llvm::Value* elemVal = ensureRValue(elemPtr, elemTy, true, node.span);
+        lastTypeInfo = elemTy;
+        lastValue = elemVal;
+        lastValueIsPointer = elemTy.isPointer() || elemTy.isStringType();
+        lastValueIsLValue = baseLVal;
+        lastValueIsMutable = baseMut;
+        return;
+    }
 
     const TypeInfo realTy = realArrayType(baseVal, baseTy);
     if (baseTy.isArray && baseTy.pointerDepth == 0) {
@@ -4755,6 +4853,27 @@ void CodeGen::visit(FunctionCallASTNode& node) {
     if ( node.callee) {
         targetFnName.clear();
         if (auto* sc = dynamic_cast<ScopeResolutionASTNode*>(node.callee.get())) {
+                        if (sc->path.size() == 2 && sc->path[0] == "List" && sc->path[1] == "new") {
+                TypeInfo listTy;
+                if (activeExpectedType && activeExpectedType->isListType()) {
+                    listTy = *activeExpectedType;
+                } else {
+                    listTy.kind = TypeInfo::Kind::List;
+                    listTy.elementType = std::make_shared<TypeInfo>(makeBuiltinTypeInfo("i64", node.span));
+                    listTy.name = "List<i64>";
+                    listTy.id = assignTypeId(listTy);
+                }
+                llvm::StructType* listStructTy = llvm::StructType::get(
+                    context, {getPtrType(), getInt64Type(), getInt64Type()}
+                );
+                lastTypeInfo = listTy;
+                lastValue = llvm::ConstantAggregateZero::get(listStructTy);
+                lastValueIsPointer = false;
+                lastValueIsLValue = false;
+                lastValueIsMutable = false;
+                return;
+            }
+
             const auto cands = getPathCandidates(sc->path);
             for (const auto& c : cands) {
                 if (functionTable.count(c) != 0) {
@@ -4812,6 +4931,92 @@ void CodeGen::visit(FunctionCallASTNode& node) {
             }
 
             TypeInfo ownerTy = implicitSelfTy.isPointer() ? implicitSelfTy.derefOnce() : implicitSelfTy;
+                        if (ownerTy.isListType() && ownerTy.elementType) {
+                llvm::StructType* listStructTy = llvm::StructType::get(
+                    context, {getPtrType(), getInt64Type(), getInt64Type()}
+                );
+                TypeInfo elemTy = *ownerTy.elementType;
+                llvm::Type* llvmElemTy = resolveLLVMType(elemTy);
+                if (!llvmElemTy || llvmElemTy->isVoidTy()) llvmElemTy = getInt8Type();
+                llvm::Value* dataPtrField = builder->CreateStructGEP(listStructTy, implicitSelfObj, 0, "list.data.ptr");
+                llvm::Value* lenPtrField = builder->CreateStructGEP(listStructTy, implicitSelfObj, 1, "list.len.ptr");
+                llvm::Value* capPtrField = builder->CreateStructGEP(listStructTy, implicitSelfObj, 2, "list.cap.ptr");
+                const std::string& m = fld->field;
+
+                if (m == "len") {
+                    lastValue = builder->CreateLoad(getInt64Type(), lenPtrField, "list.len");
+                    lastTypeInfo = makeBuiltinTypeInfo("u64", node.span);
+                    lastValueIsPointer = false; lastValueIsLValue = false; lastValueIsMutable = false;
+                    return;
+                }
+                if (m == "free") {
+                    llvm::Value* dataPtr = builder->CreateLoad(getPtrType(), dataPtrField, "list.data");
+                    llvm::FunctionCallee freeFn = module->getOrInsertFunction(
+                        "free", llvm::FunctionType::get(getVoidType(), {getPtrType()}, false)
+                    );
+                    builder->CreateCall(freeFn, {dataPtr});
+                    builder->CreateStore(llvm::ConstantPointerNull::get(getPtrType()), dataPtrField);
+                    builder->CreateStore(llvm::ConstantInt::get(getInt64Type(), 0), lenPtrField);
+                    builder->CreateStore(llvm::ConstantInt::get(getInt64Type(), 0), capPtrField);
+                    lastTypeInfo = makeBuiltinTypeInfo("void", node.span);
+                    lastValue = nullptr; lastValueIsPointer = false; lastValueIsLValue = false; lastValueIsMutable = false;
+                    return;
+                }
+                if (m == "pop") {
+                    llvm::Value* lenVal = builder->CreateLoad(getInt64Type(), lenPtrField, "list.len");
+                    llvm::Value* newLen = builder->CreateSub(lenVal, llvm::ConstantInt::get(getInt64Type(), 1), "list.newlen");
+                    builder->CreateStore(newLen, lenPtrField);
+                    llvm::Value* dataPtr = builder->CreateLoad(getPtrType(), dataPtrField, "list.data");
+                    llvm::Value* elemPtr = builder->CreateGEP(llvmElemTy, dataPtr, {newLen}, "list.pop.ptr");
+                    lastValue = builder->CreateLoad(llvmElemTy, elemPtr, "list.pop.val");
+                    lastTypeInfo = elemTy;
+                    lastValueIsPointer = elemTy.isPointer() || elemTy.isStringType();
+                    lastValueIsLValue = false; lastValueIsMutable = false;
+                    return;
+                }
+                if (m == "push" && !node.arguments.empty()) {
+                    TypeInfo argTy;
+                    llvm::Value* argVal = generateExpression(node.arguments[0].get(), &argTy, nullptr, nullptr, &elemTy);
+                    const Span aSpan = node.arguments[0] ? node.arguments[0]->span : node.span;
+                    argVal = requireValue(argVal, argTy, aSpan);
+                    argVal = castValueToType(argVal, argTy, elemTy, aSpan, false);
+
+                    llvm::Value* lenVal = builder->CreateLoad(getInt64Type(), lenPtrField, "list.len");
+                    llvm::Value* capVal = builder->CreateLoad(getInt64Type(), capPtrField, "list.cap");
+                    llvm::Value* needGrow = builder->CreateICmpUGE(lenVal, capVal, "list.grow");
+
+                    llvm::BasicBlock* growBB = llvm::BasicBlock::Create(context, "list.grow.bb", currentFunction);
+                    llvm::BasicBlock* afterBB = llvm::BasicBlock::Create(context, "list.after.grow", currentFunction);
+                    builder->CreateCondBr(needGrow, growBB, afterBB);
+
+                    builder->SetInsertPoint(growBB);
+                    llvm::Value* isZero = builder->CreateICmpEQ(capVal, llvm::ConstantInt::get(getInt64Type(), 0));
+                    llvm::Value* doubled = builder->CreateMul(capVal, llvm::ConstantInt::get(getInt64Type(), 2));
+                    llvm::Value* newCap = builder->CreateSelect(isZero, llvm::ConstantInt::get(getInt64Type(), 4), doubled, "list.newcap");
+                    uint64_t elemBytes = module->getDataLayout().getTypeAllocSize(llvmElemTy);
+                    if (elemBytes == 0) elemBytes = 1;
+                    llvm::Value* totalBytes = builder->CreateMul(newCap, llvm::ConstantInt::get(getInt64Type(), elemBytes), "list.bytes");
+                    llvm::Value* oldData = builder->CreateLoad(getPtrType(), dataPtrField, "list.olddata");
+                    llvm::FunctionCallee reallocFn = module->getOrInsertFunction(
+                        "realloc", llvm::FunctionType::get(getPtrType(), {getPtrType(), getInt64Type()}, false)
+                    );
+                    llvm::Value* newData = builder->CreateCall(reallocFn, {oldData, totalBytes}, "list.newdata");
+                    builder->CreateStore(newData, dataPtrField);
+                    builder->CreateStore(newCap, capPtrField);
+                    builder->CreateBr(afterBB);
+
+                    builder->SetInsertPoint(afterBB);
+                    llvm::Value* dataPtr = builder->CreateLoad(getPtrType(), dataPtrField, "list.data");
+                    llvm::Value* elemPtr = builder->CreateGEP(llvmElemTy, dataPtr, {lenVal}, "list.push.ptr");
+                    builder->CreateStore(argVal, elemPtr);
+                    llvm::Value* nextLen = builder->CreateAdd(lenVal, llvm::ConstantInt::get(getInt64Type(), 1));
+                    builder->CreateStore(nextLen, lenPtrField);
+                    lastTypeInfo = makeBuiltinTypeInfo("void", node.span);
+                    lastValue = nullptr; lastValueIsPointer = false; lastValueIsLValue = false; lastValueIsMutable = false;
+                    return;
+                }
+            }
+
             if (!ownerTy.name.empty()) {
                 const std::string mSym = methodSymbolName(ownerTy.name, fld->field);
                 if (functionTable.count(mSym) != 0) {
@@ -6113,11 +6318,12 @@ void CodeGen::visit(PathPatternASTNode& node) {
     llvm::Value* rval = ensureRValue(pVal, pTy, isLVal, node.span);
     llvm::Value* lhs = currentMatchValue;
     llvm::Value* rhs = rval;
+
     if (lhs && rhs && lhs->getType() != rhs->getType() && lhs->getType()->isIntegerTy() && rhs->getType()->isIntegerTy()) {
         if (lhs->getType()->getIntegerBitWidth() >= rhs->getType()->getIntegerBitWidth()) {
-            rhs = castValueToType(rhs, pTy, currentMatchType, node.span, true);
+                        rhs = builder->CreateIntCast(rhs, lhs->getType(), isSignedIntType(pTy), "pat.cast");
         } else {
-            lhs = castValueToType(lhs, currentMatchType, pTy, node.span, true);
+                lhs = builder->CreateIntCast(lhs, rhs->getType(), isSignedIntType(currentMatchType), "pat.cast");
         }
     }
     lastTypeInfo = makeBuiltinTypeInfo("bool");

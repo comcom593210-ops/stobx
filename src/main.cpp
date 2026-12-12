@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <unordered_set>
 #include <utility>
 
 using namespace stobx;
@@ -157,6 +158,62 @@ void printParserErrors(const Parser& parser) {
     }
 }
 
+void resolveFileImports(
+    ProgramASTNode* root,
+    const std::filesystem::path& baseDir,
+    std::unordered_set<std::string>& loadedFiles
+) {
+    if (!root) return;
+    std::vector<std::unique_ptr<ASTNode>> prefixStmts;
+    std::vector<std::unique_ptr<ASTNode>> bodyStmts;
+
+    for (auto& stmt : root->statements) {
+        if (auto* imp = dynamic_cast<ImportDeclASTNode*>(stmt.get())) {
+            std::filesystem::path rel;
+            for (const auto& part : imp->path) {
+                rel /= part;
+            }
+            rel += ".stobx";
+            std::filesystem::path candidate = baseDir / rel;
+            std::error_code ec;
+            if (std::filesystem::exists(candidate, ec) && std::filesystem::is_regular_file(candidate, ec)) {
+                std::string canon = std::filesystem::weakly_canonical(candidate, ec).string();
+                bool hasModuleDecl = false;
+                if (loadedFiles.insert(canon).second) {
+                    std::string impSrc = readFileContents(candidate.string());
+                    Lexer impLexer(impSrc, candidate.string());
+                    auto impTokens = impLexer.tokenize();
+                    if (impLexer.hasErrors()) {
+                        throw std::runtime_error("Lexer error in imported file: " + candidate.string());
+                    }
+                    auto impParser = std::make_unique<Parser>(impTokens, impSrc, candidate.string());
+                    auto impAst = impParser->parse();
+                    if (hasParserErrors(*impParser)) {
+                        printParserErrors(*impParser);
+                        throw std::runtime_error("Parser error in imported file: " + candidate.string());
+                    }
+                    resolveFileImports(impAst.get(), candidate.parent_path(), loadedFiles);
+                    for (auto& s : impAst->statements) {
+                        if (dynamic_cast<ModuleDeclASTNode*>(s.get())) {
+                            hasModuleDecl = true;
+                        }
+                        prefixStmts.push_back(std::move(s));
+                    }
+                }
+                if (!hasModuleDecl) {
+                    continue;
+                }
+            }
+        }
+        bodyStmts.push_back(std::move(stmt));
+    }
+
+    for (auto& s : bodyStmts) {
+        prefixStmts.push_back(std::move(s));
+    }
+    root->statements = std::move(prefixStmts);
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -260,6 +317,17 @@ int main(int argc, char* argv[]) {
                 printParserErrors(*parser);
             }
             return 1;
+        }
+
+        {
+            std::unordered_set<std::string> loadedImports;
+            std::error_code ec;
+            loadedImports.insert(std::filesystem::weakly_canonical(opts.inputPath, ec).string());
+            const std::filesystem::path importBase =
+                std::filesystem::path(opts.inputPath).parent_path().empty()
+                    ? std::filesystem::path(".")
+                    : std::filesystem::path(opts.inputPath).parent_path();
+            resolveFileImports(ast.get(), importBase, loadedImports);
         }
 
         SemanticAnalyzer semanticAnalyzer;
@@ -374,6 +442,8 @@ int main(int argc, char* argv[]) {
         std::cerr << "Error: " << e.what() << "\n";
         return 1;
     }
+
 // 2026/10/5
+
     return 0;
 }

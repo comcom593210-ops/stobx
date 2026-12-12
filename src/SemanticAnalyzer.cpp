@@ -675,7 +675,24 @@ SemanticAnalyzer::TypeInfo SemanticAnalyzer::resolveTypeSpec(const TypeSpec& spe
         }
         return bound;
     }
-
+    if (chosen == "List") {
+        TypeInfo elem = !expanded.genericArgs.empty()
+            ? resolveTypeSpec(expanded.genericArgs[0], "i64", span)
+            : makeBuiltinType("i64");
+        if (elem.isError()) {
+            return makeErrorType();
+        }
+        TypeInfo listTy;
+        listTy.kind = TypeInfo::Kind::List;
+        listTy.name = "List<" + elem.toString() + ">";
+        listTy.isMutable = expanded.isMutable;
+        listTy.elementType = std::make_shared<TypeInfo>(std::move(elem));
+        for (int i = 0; i < expanded.pointerDepth; ++i) {
+            listTy = listTy.pointerTo(expanded.isMutable);
+        }
+        return listTy;
+    }
+    
     TypeInfo base = makeBuiltinType(chosen);
     if (!isBuiltinTypeName(chosen)) {
         if (StructInfo* si = findCompositeInfo(chosen)) {
@@ -812,6 +829,19 @@ bool SemanticAnalyzer::isImplicitlyConvertible(const TypeInfo& target, const Typ
     if (target.equals(source)) {
         return true;
     }
+        if (target.isArray && source.isArray &&
+        target.hasArraySize == source.hasArraySize &&
+        (!target.hasArraySize || target.arraySize == source.arraySize) &&
+        target.elementType && source.elementType &&
+        isImplicitlyConvertible(*target.elementType, *source.elementType)) {
+        return true;
+    }
+        if (target.isList() && source.isList() &&
+        target.elementType && source.elementType &&
+        (source.elementType->isVoid() || target.elementType->equals(*source.elementType))) {
+        return true;
+    }
+
     if (target.isPointer() && source.isPointer()) {
         if (source.isNullLiteral) {
             return true;
@@ -1341,6 +1371,61 @@ void SemanticAnalyzer::visit(NullLiteralASTNode&) {
     lastExprIsMutable = false;
 }
 
+void SemanticAnalyzer::visit(ArrayLiteralASTNode& node) {
+    if (node.elements.empty()) {
+        recordDiagnostic(CodeGenDiag::makeStageDiagnostic(
+            "C011",
+            "semantic",
+            "empty array literal requires at least one element",
+            currentFile,
+            node.span.isValid() ? node.span.start.line : 1,
+            node.span.isValid() ? node.span.start.column : 1,
+            1,
+            CodeGenSeverity::Error,
+            {},
+            {},
+            {},
+            currentSource
+        ));
+        lastExprType = makeErrorType();
+        lastExprIsLValue = false;
+        lastExprIsMutable = false;
+        return;
+    }
+
+    TypeInfo elemTy = evalExpr(node.elements[0].get());
+    for (size_t i = 1; i < node.elements.size(); ++i) {
+        TypeInfo curTy = evalExpr(node.elements[i].get(), elemTy.isError() ? nullptr : &elemTy);
+        if (!elemTy.isError() && !curTy.isError() && !isImplicitlyConvertible(elemTy, curTy)) {
+            if (isImplicitlyConvertible(curTy, elemTy)) {
+                elemTy = curTy;
+            } else {
+                recordDiagnostic(CodeGenDiag::makeTypeMismatch(
+                    currentFile,
+                    elemTy.toString(),
+                    curTy.toString(),
+                    node.elements[i] && node.elements[i]->span.isValid() ? node.elements[i]->span.start.line : 1,
+                    node.elements[i] && node.elements[i]->span.isValid() ? node.elements[i]->span.start.column : 1,
+                    currentSource,
+                    1
+                ));
+            }
+        }
+    }
+
+    TypeInfo arr;
+    arr.kind = TypeInfo::Kind::Array;
+    arr.name = elemTy.toString();
+    arr.isArray = true;
+    arr.hasArraySize = true;
+    arr.arraySize = node.elements.size();
+    arr.isMutable = false;
+    arr.elementType = std::make_shared<TypeInfo>(elemTy);
+    lastExprType = arr;
+    lastExprIsLValue = false;
+    lastExprIsMutable = false;
+}
+
 void SemanticAnalyzer::visit(StructLiteralASTNode& node) {
     StructInfo* info = findCompositeInfo(node.typeName);
     if (!info) {
@@ -1387,7 +1472,7 @@ void SemanticAnalyzer::visit(StructLiteralASTNode& node) {
     }
 
     TypeInfo res;
-    res.kind = TypeInfo::Kind::Struct;
+        res.kind = info->isUnion ? TypeInfo::Kind::Union : TypeInfo::Kind::Struct;
     res.name = info->name;
     lastExprType = res;
     lastExprIsLValue = false;
@@ -1607,7 +1692,13 @@ void SemanticAnalyzer::visit(IndexASTNode& node) {
         lastExprType = makeErrorType();
         return;
     }
-
+    if (baseTy.isList() && baseTy.elementType) {
+        lastExprType = *baseTy.elementType;
+        lastExprIsLValue = baseLVal;
+        lastExprIsMutable = baseMut;
+        return;
+    }
+    
     if (baseTy.isString()) {
         TypeInfo ch = makeCharType();
         ch.isMutable = false;
@@ -1718,8 +1809,23 @@ void SemanticAnalyzer::visit(TryASTNode& node) {
 void SemanticAnalyzer::visit(FunctionCallASTNode& node) {
     std::string fnName = node.name;
         bool hasImplicitSelf = false;
-    if (fnName.empty() && node.callee) {
+       
+    if ( node.callee) {
         if (auto* sc = dynamic_cast<ScopeResolutionASTNode*>(node.callee.get())) {
+                        if (sc->path.size() == 2 && sc->path[0] == "List" && sc->path[1] == "new") {
+                for (const auto& arg : node.arguments) {
+                    evalExpr(arg.get());
+                }
+                TypeInfo listTy;
+                listTy.kind = TypeInfo::Kind::List;
+                listTy.elementType = std::make_shared<TypeInfo>(makeVoidType());
+                listTy.name = "List<void>";
+                lastExprType = listTy;
+                lastExprIsLValue = false;
+                lastExprIsMutable = false;
+                return;
+            }
+
             const auto cands = buildPathCandidates(sc->path);
             for (const auto& c : cands) {
                 if (functions.count(c) != 0) {
@@ -1735,10 +1841,42 @@ void SemanticAnalyzer::visit(FunctionCallASTNode& node) {
             }
         } else if (auto* v = dynamic_cast<VariableASTNode*>(node.callee.get())) {
             fnName = v->name;
-        }
+        
                 } else if (auto* fld = dynamic_cast<FieldAccessASTNode*>(node.callee.get())) {
             TypeInfo objTy = evalExpr(fld->object.get());
             TypeInfo ownerTy = objTy.isPointer() ? objTy.derefOnce() : objTy;
+
+                        if (ownerTy.isList() && ownerTy.elementType) {
+                const std::string& m = fld->field;
+                if (m == "push") {
+                    if (node.arguments.size() == 1) {
+                        evalExpr(node.arguments[0].get(), ownerTy.elementType.get());
+                    }
+                    lastExprType = makeVoidType();
+                    lastExprIsLValue = false;
+                    lastExprIsMutable = false;
+                    return;
+                }
+                if (m == "pop") {
+                    lastExprType = *ownerTy.elementType;
+                    lastExprIsLValue = false;
+                    lastExprIsMutable = false;
+                    return;
+                }
+                if (m == "len") {
+                    lastExprType = makeBuiltinType("u64");
+                    lastExprIsLValue = false;
+                    lastExprIsMutable = false;
+                    return;
+                }
+                if (m == "free") {
+                    lastExprType = makeVoidType();
+                    lastExprIsLValue = false;
+                    lastExprIsMutable = false;
+                    return;
+                }
+            }
+
             if (!ownerTy.name.empty()) {
                 const std::string mSym = methodSymbolName(ownerTy.name, fld->field);
                 if (functions.count(mSym) != 0) {
@@ -1866,7 +2004,7 @@ void SemanticAnalyzer::visit(FunctionCallASTNode& node) {
     lastExprIsLValue = false;
     lastExprIsMutable = false;
 }
-
+}
 void SemanticAnalyzer::visit(UnaryASTNode& node) {
     if (node.op == "&") {
         bool opLVal = false;

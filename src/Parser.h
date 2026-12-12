@@ -131,6 +131,7 @@ enum class NodeKind {
     BoolLiteral,
     NullLiteral,
     StructLiteral,
+    ArrayLiteral,
     Variable,
     ScopeResolution,
     FieldAccess,
@@ -258,6 +259,17 @@ public:
           fields(std::move(fields)) {}
 
     NodeKind kind() const noexcept override { return NodeKind::StructLiteral; }
+    void accept(ASTVisitor& visitor) override;
+};
+
+class ArrayLiteralASTNode : public ASTNode {
+public:
+    std::vector<std::unique_ptr<ASTNode>> elements;
+
+    explicit ArrayLiteralASTNode(std::vector<std::unique_ptr<ASTNode>> elements)
+        : elements(std::move(elements)) {}
+
+    NodeKind kind() const noexcept override { return NodeKind::ArrayLiteral; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -847,6 +859,7 @@ public:
 
     virtual void visit(NumberASTNode& node) = 0;
         virtual void visit(StructLiteralASTNode& node) = 0;
+            virtual void visit(ArrayLiteralASTNode& node) = 0;
     virtual void visit(StringASTNode& node) = 0;
     virtual void visit(CharLiteralASTNode& node) = 0;
     virtual void visit(BoolLiteralASTNode& node) = 0;
@@ -1132,6 +1145,7 @@ private:
         std::vector<TypeSpec> genericArgs,
         const Token& startTok
     );
+    std::unique_ptr<ASTNode> parseArrayLiteral();
 
     std::unique_ptr<ASTNode> parseIfStatement();
     std::unique_ptr<ASTNode> parsePrintStatement();

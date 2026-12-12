@@ -54,7 +54,10 @@ public:
             Struct,
             Union,
             Enum,
-            Function
+            Function,
+      
+            List
+
         };
 
         TypeId id;
@@ -77,6 +80,10 @@ public:
         bool isPointer() const noexcept {
             return pointerDepth > 0 || kind == Kind::Pointer;
         }
+                bool isListType() const noexcept {
+            return kind == Kind::List && pointerDepth == 0 && !isArray;
+        }
+
         bool isStringType() const noexcept {
             return kind == Kind::String && pointerDepth == 0 && !isArray;
         }
@@ -122,7 +129,8 @@ public:
         }
 
         TypeInfo derefOnce() const {
-            if (pointerDepth == 1 && isArray) {
+            if (pointerDepth == 1 && (isArray || kind == Kind::List)) {
+
                 TypeInfo d = *this;
                 d.id = TypeId{};
                 d.pointerDepth = 0;
@@ -233,6 +241,8 @@ public:
     void visit(stobx::BoolLiteralASTNode& node) override;
     void visit(stobx::NullLiteralASTNode& node) override;
         void visit(stobx::StructLiteralASTNode& node) override;
+    void visit(stobx::ArrayLiteralASTNode& node) override;
+
 
     void visit(stobx::VariableASTNode& node) override;
     void visit(stobx::ScopeResolutionASTNode& node) override;

@@ -29,6 +29,7 @@ public:
             Enum,
             Pointer,
             Array,
+            List,
             Function,
             Error
         };
@@ -75,6 +76,7 @@ public:
         bool isNumeric() const {
             return isInt() || isUInt() || isFloat() || isChar();
         }
+        bool isList() const { return kind == Kind::List && pointerDepth == 0 && !isArray; }
 
         bool equals(const TypeInfo& other) const {
             if (kind != other.kind || pointerDepth != other.pointerDepth || isArray != other.isArray) {
@@ -114,6 +116,11 @@ public:
                 }
                 return next;
             }
+                    if (pointerDepth == 1 && kind == Kind::List) {
+            TypeInfo res = *this;
+            res.pointerDepth = 0;
+            return res;
+        }
             if (pointerDepth == 1) {
                 if (elementType) {
                     return *elementType;
@@ -159,6 +166,11 @@ public:
 
         std::string toString() const {
             std::string base;
+                        if (kind == Kind::List && pointerDepth == 0 && !isArray) {
+                std::string elemStr = elementType ? elementType->toString() : "i64";
+                return "List<" + elemStr + ">";
+            }
+            
             if (isArray) {
                 std::string elemStr = elementType ? elementType->toString() : name;
                 base = hasArraySize
@@ -238,6 +250,7 @@ public:
 
     void visit(NumberASTNode& node) override;
     void visit(StringASTNode& node) override;
+        void visit(ArrayLiteralASTNode& node) override;
     void visit(CharLiteralASTNode& node) override;
     void visit(BoolLiteralASTNode& node) override;
     void visit(NullLiteralASTNode& node) override;

@@ -1,16 +1,93 @@
+extern "C" do abs(x: i32) -> i32;
+
+type Num = i32;
+
+enum Color {
+    Red,
+    Green,
+    Blue
+}
+
+union Value {
+    i: i32,
+    f: f64
+}
+
 struct Point {
-    x: u32,
-    y: u32
+    x: i32,
+    y: i32
 }
 
 impl Point {
-    do getX(self) -> u32 {
-        return self.x;
+    do sum(self) -> i32 {
+        return self.x + self.y;
     }
 }
 
+do identity<T>(x: T) -> T {
+    return x;
+}
+
 do main() -> i32 {
-    let p: Point = Point { x: 7, y: 9 };
-    pri(p.getX());
+    // 1. الأنواع الأساسية والتحويل و extern
+    let n: Num = -42 as i32;
+    let flag: bool = true;
+    let ch: char = 'S';
+    pri(abs(n));
+    pri(flag);
+    pri(ch);
+
+    // 2. struct + impl + union + Generics
+    let p = Point { x: 10, y: 15 };
+    let v = Value { i: 99 };
+    pri(p.sum());
+    pri(v.i);
+    pri(identity(77));
+
+    // 3. enum + match
+    let c: Color= Color::Green;
+    let code: i32 = match c {
+        Color::Red => 1,
+        Color::Green => 2,
+        _ => 3
+    };
+    pri(code);
+
+    // 4. الحلقات (while + loop + for)
+    let mut i: i32 = 0;
+    while (i < 2) {
+        i = i + 1;
+    }
+    pri(i);
+
+    let mut k: i32 = 0;
+    loop {
+        k = k + 1;
+        if (k == 3) {
+            break;
+        }
+    }
+    pri(k);
+
+    for (let mut j: i32 = 0; j < 2; j = j + 1) {
+        pri(j);
+    }
+
+    // 5. المصفوفات الثابتة (Array) + المؤشرات
+    let arr: [u32; 3] = [10, 20, 30];
+    pri(arr[2]);
+    let mut x: i32 = 5;
+    let px = &x;
+    pri(*px);
+
+    // 6. القائمة الديناميكية (List<T>)
+    let mut list: List<u32> = List::new();
+    list.push(100);
+    list.push(200);
+    pri(list.len());
+    pri(list.pop());
+    pri(list[0]);
+    list.free();
+
     return 0;
 }
