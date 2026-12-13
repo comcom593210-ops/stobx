@@ -1890,6 +1890,56 @@ void SemanticAnalyzer::visit(FunctionCallASTNode& node) {
 
     }
 
+        if (!hasImplicitSelf && fnName == "len" && node.arguments.size() == 1) {
+        TypeInfo argTy = evalExpr(node.arguments[0].get());
+        if (!argTy.isError() && !argTy.isString() && !argTy.isList()) {
+            recordDiagnostic(CodeGenDiag::makeTypeMismatch(
+                currentFile, "string or List", argTy.toString(),
+                node.arguments[0] && node.arguments[0]->span.isValid() ? node.arguments[0]->span.start.line : 1,
+                node.arguments[0] && node.arguments[0]->span.isValid() ? node.arguments[0]->span.start.column : 1,
+                currentSource, 1
+            ));
+        }
+        lastExprType = makeBuiltinType("u64");
+        lastExprIsLValue = false;
+        lastExprIsMutable = false;
+        return;
+    }
+
+    if (!hasImplicitSelf && fnName == "slice" && node.arguments.size() == 3) {
+        TypeInfo strTy = evalExpr(node.arguments[0].get());
+        TypeInfo startTy = evalExpr(node.arguments[1].get());
+        TypeInfo endTy = evalExpr(node.arguments[2].get());
+        if (!strTy.isError() && !strTy.isString()) {
+            recordDiagnostic(CodeGenDiag::makeTypeMismatch(
+                currentFile, "string", strTy.toString(),
+                node.arguments[0] && node.arguments[0]->span.isValid() ? node.arguments[0]->span.start.line : 1,
+                node.arguments[0] && node.arguments[0]->span.isValid() ? node.arguments[0]->span.start.column : 1,
+                currentSource, 1
+            ));
+        }
+        if (!startTy.isError() && (!startTy.isIntegerLike() || startTy.isBool())) {
+            recordDiagnostic(CodeGenDiag::makeTypeMismatch(
+                currentFile, "integer", startTy.toString(),
+                node.arguments[1] && node.arguments[1]->span.isValid() ? node.arguments[1]->span.start.line : 1,
+                node.arguments[1] && node.arguments[1]->span.isValid() ? node.arguments[1]->span.start.column : 1,
+                currentSource, 1
+            ));
+        }
+        if (!endTy.isError() && (!endTy.isIntegerLike() || endTy.isBool())) {
+            recordDiagnostic(CodeGenDiag::makeTypeMismatch(
+                currentFile, "integer", endTy.toString(),
+                node.arguments[2] && node.arguments[2]->span.isValid() ? node.arguments[2]->span.start.line : 1,
+                node.arguments[2] && node.arguments[2]->span.isValid() ? node.arguments[2]->span.start.column : 1,
+                currentSource, 1
+            ));
+        }
+        lastExprType = makeBuiltinType("string");
+        lastExprIsLValue = false;
+        lastExprIsMutable = false;
+        return;
+    }
+
     const FunctionSignature* sig = findFunctionSignature(fnName);
     if (!sig) {
         const auto it = functions.find(fnName);

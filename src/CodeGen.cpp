@@ -4132,6 +4132,26 @@ llvm::Value* CodeGen::generateAddressOfExpression(ASTNode* expr, TypeInfo* outTy
         llvm::Value* idxVal = generateExpression(idxNode->index.get(), &idxTy);
         idxVal = requireValue(idxVal, idxTy, idxNode->index ? idxNode->index->span : idxNode->span);
         idxVal = castValueToType(idxVal, idxTy, makeBuiltinTypeInfo("isize"), idxNode->span, true);
+        if (baseTy.isListType() && baseTy.elementType) {
+            llvm::StructType* listStructTy = llvm::StructType::get(
+                context, {getPtrType(), getInt64Type(), getInt64Type()}
+            );
+            llvm::Value* listPtr = baseVal;
+            if (!listPtr->getType()->isPointerTy()) {
+                llvm::Value* tmp = createEntryAlloca(currentFunction, listStructTy, "list.addr.tmp");
+                if (baseVal) builder->CreateStore(baseVal, tmp);
+                listPtr = tmp;
+            }
+            llvm::Value* dataPtrField = builder->CreateStructGEP(listStructTy, listPtr, 0, "list.data.ptr");
+            llvm::Value* dataPtr = builder->CreateLoad(getPtrType(), dataPtrField, "list.data");
+            TypeInfo elemTy = *baseTy.elementType;
+            llvm::Type* llvmElemTy = resolveLLVMType(elemTy);
+            if (!llvmElemTy || llvmElemTy->isVoidTy()) llvmElemTy = getInt8Type();
+            llvm::Value* elemPtr = builder->CreateGEP(llvmElemTy, dataPtr, {idxVal}, "list.elem.ptr");
+            if (outType) *outType = elemTy.pointerTo(baseMut);
+            if (outMutable) *outMutable = baseMut;
+            return elemPtr;
+        }
 
         const TypeInfo realTy = realArrayType(baseVal, baseTy);
         if (baseTy.isArray && baseTy.pointerDepth == 0) {
@@ -5163,6 +5183,120 @@ void CodeGen::visit(FunctionCallASTNode& node) {
             lastValue = callRes;
         }
         lastValueIsPointer = lastTypeInfo.isPointer() || lastTypeInfo.isStringType();
+        lastValueIsLValue = false;
+        lastValueIsMutable = false;
+        return;
+    }
+    if (!hasImplicitSelf && !callingFunctionPointerVar && targetFnName == "len" && node.arguments.size() == 1) {
+        TypeInfo argTy;
+        llvm::Value* argVal = generateExpression(node.arguments[0].get(), &argTy);
+        argVal = requireValue(argVal, argTy, node.arguments[0]->span);
+        if (argTy.isListType()) {
+            llvm::StructType* listStructTy = llvm::StructType::get(
+                context, {getPtrType(), getInt64Type(), getInt64Type()}
+            );
+            llvm::Value* listPtr = argVal;
+            if (!listPtr->getType()->isPointerTy()) {
+                llvm::Value* tmp = createEntryAlloca(currentFunction, listStructTy, "list.len.tmp");
+                if (argVal) builder->CreateStore(argVal, tmp);
+                listPtr = tmp;
+            }
+            llvm::Value* lenPtr = builder->CreateStructGEP(listStructTy, listPtr, 1, "list.len.ptr");
+            lastTypeInfo = makeBuiltinTypeInfo("u64", node.span);
+            lastValue = builder->CreateLoad(getInt64Type(), lenPtr, "list.len");
+            lastValueIsPointer = false;
+            lastValueIsLValue = false;
+            lastValueIsMutable = false;
+            return;
+        }
+        llvm::Type* sizeTy = getIntPtrType();
+        llvm::FunctionType* strlenTy = llvm::FunctionType::get(sizeTy, {getPtrType()}, false);
+        llvm::FunctionCallee strlenFn = module->getOrInsertFunction("strlen", strlenTy);
+        llvm::Value* p = argVal ? argVal : llvm::ConstantPointerNull::get(getPtrType());
+        llvm::Value* isNull = builder->CreateIsNull(p, "len.isnull");
+        llvm::BasicBlock* nullBB = llvm::BasicBlock::Create(context, "len.null", currentFunction);
+        llvm::BasicBlock* nonNullBB = llvm::BasicBlock::Create(context, "len.nonnull", currentFunction);
+        llvm::BasicBlock* mergeBB = llvm::BasicBlock::Create(context, "len.merge", currentFunction);
+        builder->CreateCondBr(isNull, nullBB, nonNullBB);
+        builder->SetInsertPoint(nullBB);
+        llvm::Value* zeroLen = llvm::ConstantInt::get(sizeTy, 0, false);
+        builder->CreateBr(mergeBB);
+        builder->SetInsertPoint(nonNullBB);
+        llvm::Value* realLen = builder->CreateCall(strlenFn, {p}, "len.call");
+        builder->CreateBr(mergeBB);
+        builder->SetInsertPoint(mergeBB);
+        llvm::PHINode* phi = builder->CreatePHI(sizeTy, 2, "len.res");
+        phi->addIncoming(zeroLen, nullBB);
+        phi->addIncoming(realLen, nonNullBB);
+        lastTypeInfo = makeBuiltinTypeInfo("u64", node.span);
+        lastValue = builder->CreateZExtOrTrunc(phi, getInt64Type(), "len.u64");
+        lastValueIsPointer = false;
+        lastValueIsLValue = false;
+        lastValueIsMutable = false;
+        return;
+    }
+
+    if (!hasImplicitSelf && !callingFunctionPointerVar && targetFnName == "slice" && node.arguments.size() == 3) {
+        TypeInfo strTy, startTy, endTy;
+        llvm::Value* strVal = generateExpression(node.arguments[0].get(), &strTy);
+        strVal = requireValue(strVal, strTy, node.arguments[0]->span);
+        llvm::Value* startVal = generateExpression(node.arguments[1].get(), &startTy);
+        startVal = requireValue(startVal, startTy, node.arguments[1]->span);
+        llvm::Value* endVal = generateExpression(node.arguments[2].get(), &endTy);
+        endVal = requireValue(endVal, endTy, node.arguments[2]->span);
+
+        llvm::Type* sizeTy = getIntPtrType();
+        startVal = castValueToType(startVal, startTy, makeBuiltinTypeInfo("u64"), node.span, true);
+        endVal = castValueToType(endVal, endTy, makeBuiltinTypeInfo("u64"), node.span, true);
+        startVal = builder->CreateZExtOrTrunc(startVal, sizeTy, "slice.s");
+        endVal = builder->CreateZExtOrTrunc(endVal, sizeTy, "slice.e");
+
+        llvm::FunctionType* strlenTy = llvm::FunctionType::get(sizeTy, {getPtrType()}, false);
+        llvm::FunctionCallee strlenFn = module->getOrInsertFunction("strlen", strlenTy);
+        llvm::Value* p = strVal ? strVal : llvm::ConstantPointerNull::get(getPtrType());
+        llvm::Value* isNull = builder->CreateIsNull(p, "slice.isnull");
+        llvm::BasicBlock* nullBB = llvm::BasicBlock::Create(context, "slice.null", currentFunction);
+        llvm::BasicBlock* nonNullBB = llvm::BasicBlock::Create(context, "slice.nonnull", currentFunction);
+        llvm::BasicBlock* mergeBB = llvm::BasicBlock::Create(context, "slice.merge", currentFunction);
+        builder->CreateCondBr(isNull, nullBB, nonNullBB);
+        builder->SetInsertPoint(nullBB);
+        llvm::Value* zeroLen = llvm::ConstantInt::get(sizeTy, 0, false);
+        builder->CreateBr(mergeBB);
+        builder->SetInsertPoint(nonNullBB);
+        llvm::Value* realLen = builder->CreateCall(strlenFn, {p}, "slice.strlen");
+        builder->CreateBr(mergeBB);
+        builder->SetInsertPoint(mergeBB);
+        llvm::PHINode* strLen = builder->CreatePHI(sizeTy, 2, "slice.totallen");
+        strLen->addIncoming(zeroLen, nullBB);
+        strLen->addIncoming(realLen, nonNullBB);
+
+        llvm::Value* clampedEnd = builder->CreateSelect(builder->CreateICmpUGT(endVal, strLen), strLen, endVal, "slice.end");
+        llvm::Value* clampedStart = builder->CreateSelect(builder->CreateICmpUGT(startVal, clampedEnd), clampedEnd, startVal, "slice.start");
+        llvm::Value* sliceLen = builder->CreateSub(clampedEnd, clampedStart, "slice.len");
+        llvm::Value* allocSz = builder->CreateAdd(sliceLen, llvm::ConstantInt::get(sizeTy, 1, false), "slice.alloc");
+
+        llvm::FunctionType* mallocTy = llvm::FunctionType::get(getPtrType(), {sizeTy}, false);
+        llvm::FunctionCallee mallocFn = module->getOrInsertFunction("malloc", mallocTy);
+        llvm::Value* buf = builder->CreateCall(mallocFn, {allocSz}, "slice.buf");
+
+        llvm::Value* hasBytes = builder->CreateICmpUGT(sliceLen, llvm::ConstantInt::get(sizeTy, 0, false), "slice.hasbytes");
+        llvm::BasicBlock* copyBB = llvm::BasicBlock::Create(context, "slice.copy", currentFunction);
+        llvm::BasicBlock* doneBB = llvm::BasicBlock::Create(context, "slice.done", currentFunction);
+        builder->CreateCondBr(hasBytes, copyBB, doneBB);
+        builder->SetInsertPoint(copyBB);
+        llvm::Value* srcPtr = builder->CreateGEP(getInt8Type(), p, {clampedStart}, "slice.src");
+        llvm::FunctionType* memcpyTy = llvm::FunctionType::get(getPtrType(), {getPtrType(), getPtrType(), sizeTy}, false);
+        llvm::FunctionCallee memcpyFn = module->getOrInsertFunction("memcpy", memcpyTy);
+        builder->CreateCall(memcpyFn, {buf, srcPtr, sliceLen});
+        builder->CreateBr(doneBB);
+        builder->SetInsertPoint(doneBB);
+
+        llvm::Value* termPtr = builder->CreateGEP(getInt8Type(), buf, {sliceLen}, "slice.term");
+        builder->CreateStore(llvm::ConstantInt::get(getInt8Type(), 0, false), termPtr);
+
+        lastTypeInfo = makeBuiltinTypeInfo("string", node.span);
+        lastValue = buf;
+        lastValueIsPointer = true;
         lastValueIsLValue = false;
         lastValueIsMutable = false;
         return;
