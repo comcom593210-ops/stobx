@@ -38,7 +38,8 @@ void MoveTracker::declare(const std::string& name,
                           OwnershipTrait trait,
                           bool isInitialized,
                           bool isMutable,
-                          bool isConst) {
+                          bool isConst,
+                          bool isStatic) {
     if (scopes_.empty()) pushScope();
     TrackedBinding b;
     b.name = name;
@@ -49,6 +50,7 @@ void MoveTracker::declare(const std::string& name,
     b.loopDepthDeclared = loopDepth_;
     b.isMutable = isMutable;
     b.isConst = isConst;
+    b.isStatic = isStatic;
     scopes_.back()[name] = std::move(b);
 }
 

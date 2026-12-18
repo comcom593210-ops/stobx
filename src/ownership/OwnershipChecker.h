@@ -72,6 +72,8 @@ private:
     std::unordered_map<std::string, FnSigInfo> fnSigs_;
     std::string currentModulePrefix_;
     bool currentInLoop_ = false;
+ int unsafeDepth_ = 0;
+ std::unordered_map<std::string, bool> externFns_;
     std::unordered_map<std::string, uint32_t> lastUseLine_;
 };
 

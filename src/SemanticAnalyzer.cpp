@@ -2831,6 +2831,12 @@ void SemanticAnalyzer::visit(ForASTNode& node) {
     popScope();
 }
 
+void SemanticAnalyzer::visit(UnsafeBlockASTNode& node) {
+ pushScope();
+ for (auto& s : node.statements) if (s) s->accept(*this);
+ popScope();
+}
+
 void SemanticAnalyzer::visit(LoopASTNode& node) {
     ++loopDepth;
     analyzeBlock(node.statements, true);

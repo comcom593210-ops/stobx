@@ -6911,6 +6911,13 @@ void CodeGen::visit(ForASTNode& node) {
     popScope();
 }
 
+void CodeGen::visit(UnsafeBlockASTNode& node) {
+ if (!requireInsertBlock(node.span, "visit(UnsafeBlockASTNode)")) return;
+ pushScope();
+ for (auto& s : node.statements) if (s) s->accept(*this);
+ popScope();
+}
+
 void CodeGen::visit(LoopASTNode& node) {
     if (!requireInsertBlock(node.span, "visit(LoopASTNode)")) return;
 

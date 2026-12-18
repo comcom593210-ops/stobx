@@ -836,6 +836,7 @@ TokenType Lexer::resolveKeyword(std::string_view lexeme) noexcept {
         case 6:
             if (lexeme == "static") return TokenType::STATIC;
             if (lexeme == "extern") return TokenType::EXTERN;
+            if (lexeme == "unsafe") return TokenType::UNSAFE;
             if (lexeme == "struct") return TokenType::STRUCT;
             if (lexeme == "module") return TokenType::MODULE;
             if (lexeme == "import") return TokenType::IMPORT;
@@ -1105,6 +1106,7 @@ const char* tokenTypeName(TokenType type) noexcept {
         case TokenType::DO: return "DO";
         case TokenType::FN: return "FN";
         case TokenType::EXTERN: return "EXTERN";
+        case TokenType::UNSAFE: return "UNSAFE";
         case TokenType::STRUCT: return "STRUCT";
         case TokenType::UNION: return "UNION";
         case TokenType::ENUM: return "ENUM";

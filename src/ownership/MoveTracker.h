@@ -17,6 +17,7 @@ struct TrackedBinding {
     int scopeDepth = 0;
     int loopDepthDeclared = 0;
     bool isConst = false;
+    bool isStatic = false;
     bool isMutable = false;
     bool isFreed = false;
     MoveOrigin lastMove;
@@ -43,7 +44,8 @@ public:
                  OwnershipTrait trait,
                  bool isInitialized,
                  bool isMutable,
-                 bool isConst);
+                 bool isConst,
+                 bool isStatic = false);
 
     TrackedBinding* lookup(const std::string& name);
     const TrackedBinding* lookup(const std::string& name) const;

@@ -21,6 +21,7 @@ enum class TokenType : uint8_t {
     DO, // Function / block keyword
     FN,
     EXTERN,
+    UNSAFE,
     STRUCT,
     UNION,
     ENUM,

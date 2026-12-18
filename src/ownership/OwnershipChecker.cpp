@@ -12,6 +12,8 @@ bool OwnershipChecker::analyze(ProgramASTNode* root,
     fnSigs_.clear();
     currentModulePrefix_.clear();
     currentInLoop_ = false;
+ unsafeDepth_ = 0;
+ externFns_.clear();
 
     if (!root) return true;
 
@@ -128,7 +130,8 @@ void OwnershipChecker::collectFunctionSig(FunctionASTNode* fn) {
         pi.trait = classifyTypeSpec(p->typeSpec);
         sig.params.push_back(std::move(pi));
     }
-    fnSigs_[fn->name] = std::move(sig);
+    if (fn->isExtern) externFns_[fn->name] = true;
+ fnSigs_[fn->name] = std::move(sig);
 }
 
 bool OwnershipChecker::extractPlace(ASTNode* node, Place& outPlace) const {
@@ -234,6 +237,10 @@ uint64_t OwnershipChecker::checkBorrowExpr(UnaryASTNode* unNode, const std::stri
         return 0;
     }
 
+    if (b->isStatic && b->isMutable) {
+        diag_.emitStaticMutBorrow(place, line, col, len);
+        return 0;
+    }
     const BorrowKind kind = (unNode->op == "&mut") ? BorrowKind::Mutable : BorrowKind::Shared;
     return borrowChecker_.createBorrow(place, kind, b->scopeDepth, holderVar, line, col, len, diag_);
 }
@@ -359,7 +366,9 @@ void OwnershipChecker::checkFunction(FunctionASTNode* fn) {
         const OwnershipTrait tr = classifyTypeSpec(p->typeSpec);
         tracker_.declare(p->name, tName, tr, true, p->isMutable, false);
     }
-    checkBlock(fn->statements, false);
+    if (fn->isUnsafe) ++unsafeDepth_;
+ checkBlock(fn->statements, false);
+ if (fn->isUnsafe) --unsafeDepth_;
     borrowChecker_.popScope();
     tracker_.popScope();
 }
@@ -403,7 +412,7 @@ void OwnershipChecker::checkStatement(ASTNode* node) {
             checkExprConsume(decl->value.get(), "moved into '" + decl->name + "'");
         }
 
-        tracker_.declare(decl->name, typeName, trait, decl->value != nullptr, decl->isMutable, decl->isConst);
+        tracker_.declare(decl->name, typeName, trait, decl->value != nullptr, decl->isMutable, decl->isConst, decl->isStatic);
         return;
     }
 
@@ -502,6 +511,7 @@ void OwnershipChecker::checkStatement(ASTNode* node) {
         borrowChecker_.restore(beforeBorrow);
         checkBlock(ifNode->statements, true);
         StateSnapshot thenState = tracker_.snapshot();
+        BorrowSnapshot thenBorrow = borrowChecker_.snapshot();
 
         tracker_.restore(beforeMove);
         borrowChecker_.restore(beforeBorrow);
@@ -509,8 +519,9 @@ void OwnershipChecker::checkStatement(ASTNode* node) {
             checkBlock(ifNode->elseStatements, true);
         }
         StateSnapshot elseState = tracker_.snapshot();
+        BorrowSnapshot elseBorrow = borrowChecker_.snapshot();
 
-        borrowChecker_.restore(beforeBorrow);
+        borrowChecker_.mergeBranches({thenBorrow, elseBorrow});
         tracker_.mergeBranches({thenState, elseState});
         return;
     }
@@ -549,7 +560,14 @@ void OwnershipChecker::checkStatement(ASTNode* node) {
         return;
     }
 
-    if (auto* loopNode = dynamic_cast<LoopASTNode*>(node)) {
+    if (auto* unsafeNode = dynamic_cast<UnsafeBlockASTNode*>(node)) {
+ ++unsafeDepth_;
+ checkBlock(unsafeNode->statements, true);
+ --unsafeDepth_;
+ return;
+ }
+
+ if (auto* loopNode = dynamic_cast<LoopASTNode*>(node)) {
         const bool prevLoop = currentInLoop_;
         currentInLoop_ = true;
         tracker_.enterLoop();
@@ -613,10 +631,41 @@ void OwnershipChecker::checkExprRead(ASTNode* node) {
             return;
         }
 
-        const std::string callName = call->name;
+        const std::string callName = call->name.empty() ? "function" : call->name;
+        struct CallBorrowArg { Place place; bool isMut; Span span; };
+        std::vector<CallBorrowArg> callBorrows;
         for (const auto& arg : call->arguments) {
-            if (!arg) continue;
-            checkExprConsume(arg.get(), "passed by value to '" + (callName.empty() ? "function" : callName) + "'");
+            if (auto* unArg = dynamic_cast<UnaryASTNode*>(arg.get())) {
+                if (unArg->op == "&" || unArg->op == "&mut") {
+                    Place bp;
+                    if (extractPlace(unArg->operand.get(), bp)) {
+                        const bool isMut = (unArg->op == "&mut");
+                        for (const auto& prev : callBorrows) {
+                            if (bp.root == prev.place.root && (bp.isPrefixOf(prev.place) || prev.place.isPrefixOf(bp))) {
+                                if (isMut || prev.isMut) {
+                                    diag_.emitCallBorrowConflict(
+                                        bp,
+                                        isMut ? "mutable" : "immutable",
+                                        prev.isMut ? "mutable" : "immutable",
+                                        callName,
+                                        unArg->span.start.line,
+                                        unArg->span.start.column,
+                                        static_cast<uint32_t>(bp.root.empty() ? 1 : bp.root.size())
+                                    );
+                                }
+                            }
+                        }
+                        callBorrows.push_back(CallBorrowArg{bp, isMut, unArg->span});
+                    }
+                }
+            }
+        }
+        if (unsafeDepth_ == 0 && !callName.empty() && externFns_.count(callName) != 0) {
+ diag_.emitUnsafeExternCall(callName, call->span.start.line, call->span.start.column, static_cast<uint32_t>(callName.size()));
+ }
+ for (const auto& arg : call->arguments) {
+ if (!arg) continue;
+            checkExprConsume(arg.get(), "passed by value to '" + callName + "'");
         }
         return;
     }

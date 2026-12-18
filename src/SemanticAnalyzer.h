@@ -284,6 +284,7 @@ public:
     void visit(WhileASTNode& node) override;
     void visit(ForASTNode& node) override;
     void visit(LoopASTNode& node) override;
+ void visit(UnsafeBlockASTNode& node) override;
     void visit(BreakASTNode& node) override;
     void visit(ContinueASTNode& node) override;
     void visit(ParameterASTNode& node) override;

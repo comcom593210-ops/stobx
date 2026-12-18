@@ -67,7 +67,18 @@ public:
                             uint32_t borrowLine,
                             uint32_t line, uint32_t col, uint32_t len);
 
-    void emitBorrowOfMoved(const Place& place,
+    void emitStaticMutBorrow(const Place& place,
+                             uint32_t line, uint32_t col, uint32_t len);
+
+    void emitCallBorrowConflict(const Place& place,
+                                const std::string& kindA,
+                                const std::string& kindB,
+                                const std::string& fnName,
+                                uint32_t line, uint32_t col, uint32_t len);
+
+    void emitUnsafeExternCall(const std::string& fnName, uint32_t line, uint32_t col, uint32_t len);
+
+ void emitBorrowOfMoved(const Place& place,
                            const MoveOrigin& origin,
                            uint32_t line, uint32_t col, uint32_t len);
 

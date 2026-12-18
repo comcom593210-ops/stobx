@@ -95,7 +95,8 @@ bool isStatementBoundaryToken(TokenType t) noexcept {
         case TokenType::ENUM:
         case TokenType::IMPL:
         case TokenType::EXTERN:
-        case TokenType::MODULE:
+ case TokenType::UNSAFE:
+ case TokenType::MODULE:
         case TokenType::IMPORT:
         case TokenType::MATCH:
         case TokenType::RETURN:
@@ -170,6 +171,7 @@ void IfASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void WhileASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void ForASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void LoopASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
+void UnsafeBlockASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void BreakASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void ContinueASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void ParameterASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
@@ -428,6 +430,11 @@ void SpanValidatorVisitor::visit(ForASTNode& node) {
             stmt->accept(*this);
         }
     }
+}
+
+void SpanValidatorVisitor::visit(UnsafeBlockASTNode& node) {
+ checkNode(node, "UnsafeBlockASTNode");
+ for (auto& s : node.statements) if (s) s->accept(*this);
 }
 
 void SpanValidatorVisitor::visit(LoopASTNode& node) {
@@ -879,6 +886,7 @@ void Parser::synchronize() noexcept {
             t == TokenType::ENUM ||
             t == TokenType::IMPL ||
             t == TokenType::EXTERN ||
+ t == TokenType::UNSAFE ||
             t == TokenType::MODULE ||
             t == TokenType::IMPORT ||
             t == TokenType::MATCH ||
@@ -1773,6 +1781,35 @@ std::unique_ptr<ASTNode> Parser::parseStatement() {
             return parseImplBlock();
         case TokenType::EXTERN:
             return parseExternFunction();
+        case TokenType::UNSAFE: {
+            const Token kwTok = advance();
+            if (peek().type == TokenType::EXTERN) {
+                auto ext = parseExternFunction();
+                if (auto* fn = dynamic_cast<FunctionASTNode*>(ext.get())) {
+                    fn->isUnsafe = true;
+                    fn->span = Span::merge(tokenSpan(kwTok), fn->span);
+                }
+                return ext;
+            }
+            if (peek().type == TokenType::DO) {
+                auto fn = parseFunction(false, true);
+                if (fn) {
+                    fn->isUnsafe = true;
+                    fn->span = Span::merge(tokenSpan(kwTok), fn->span);
+                }
+                return fn;
+            }
+            consume(TokenType::LBRACE, "expected '{' after 'unsafe'");
+            std::vector<std::unique_ptr<ASTNode>> stmts;
+            while (cursor < tokens.size() && peek().type != TokenType::RBRACE) {
+                auto s = parseStatement();
+                if (s) stmts.push_back(std::move(s));
+            }
+            consume(TokenType::RBRACE, "expected '}' to close unsafe block");
+            auto node = std::make_unique<UnsafeBlockASTNode>(std::move(stmts));
+            node->span = Span::merge(tokenSpan(kwTok), tokenSpan(previousToken()));
+            return node;
+        }
         case TokenType::DO:
             return parseFunction(false, true);
         case TokenType::LET:

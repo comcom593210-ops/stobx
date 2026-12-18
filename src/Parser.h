@@ -161,6 +161,7 @@ enum class NodeKind {
     While,
     For,
     Loop,
+    UnsafeBlock,
     Break,
     Continue,
     Parameter,
@@ -724,6 +725,17 @@ public:
     NodeKind kind() const noexcept override { return NodeKind::Loop; }
     void accept(ASTVisitor& visitor) override;
 };
+
+class UnsafeBlockASTNode : public ASTNode {
+public:
+    std::vector<std::unique_ptr<ASTNode>> statements;
+
+    explicit UnsafeBlockASTNode(std::vector<std::unique_ptr<ASTNode>> statements)
+        : statements(std::move(statements)) {}
+
+    NodeKind kind() const noexcept override { return NodeKind::UnsafeBlock; }
+    void accept(ASTVisitor& visitor) override;
+};
 class BreakASTNode : public ASTNode {
 public:
     BreakASTNode() = default;
@@ -767,6 +779,7 @@ public:
     std::string returnType;
     bool isExtern = false;
     bool isMethod = false;
+    bool isUnsafe = false;
 
     std::vector<std::unique_ptr<ParameterASTNode>> parameters;
     std::vector<std::unique_ptr<ASTNode>> statements;
@@ -893,6 +906,7 @@ public:
     virtual void visit(WhileASTNode& node) = 0;
     virtual void visit(ForASTNode& node) = 0;
     virtual void visit(LoopASTNode& node) = 0;
+    virtual void visit(UnsafeBlockASTNode& node) = 0;
     virtual void visit(BreakASTNode& node) = 0;
     virtual void visit(ContinueASTNode& node) = 0;
     virtual void visit(ParameterASTNode& node) = 0;
@@ -942,6 +956,7 @@ public:
     void visit(WhileASTNode& node) override;
     void visit(ForASTNode& node) override;
     void visit(LoopASTNode& node) override;
+    void visit(UnsafeBlockASTNode& node) override;
     void visit(BreakASTNode& node) override;
     void visit(ContinueASTNode& node) override;
     void visit(ParameterASTNode& node) override;

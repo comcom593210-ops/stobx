@@ -183,6 +183,29 @@ void BorrowChecker::expireBeforeLine(uint32_t currentLine, const std::unordered_
     );
 }
 
+void BorrowChecker::mergeBranches(const std::vector<BorrowSnapshot>& branchSnaps) {
+    if (branchSnaps.empty()) return;
+    activeLoans_.clear();
+    holderToLoan_.clear();
+    uint64_t maxId = nextLoanId_;
+    for (const auto& snap : branchSnaps) {
+        if (snap.nextId > maxId) maxId = snap.nextId;
+        for (const auto& loan : snap.activeLoans) {
+            bool dup = false;
+            for (const auto& existing : activeLoans_) {
+                if (existing.id == loan.id) { dup = true; break; }
+            }
+            if (!dup) {
+                activeLoans_.push_back(loan);
+                if (!loan.holderVar.empty()) {
+                    holderToLoan_[loan.holderVar] = loan.id;
+                }
+            }
+        }
+    }
+    nextLoanId_ = maxId;
+}
+
 BorrowSnapshot BorrowChecker::snapshot() const {
     return BorrowSnapshot{activeLoans_, holderToLoan_, nextLoanId_};
 }

@@ -202,6 +202,39 @@ void OwnershipDiagnostics::emitBorrowOfMoved(const Place& place,
              note.str());
 }
 
+void OwnershipDiagnostics::emitStaticMutBorrow(const Place& place,
+                                                 uint32_t line, uint32_t col, uint32_t len) {
+    pushDiag("O107",
+             "creating a reference to mutable static variable '" + place.toString() + "' is denied",
+             line, col, len,
+             CodeGenSeverity::Error,
+             "avoid borrowing global 'static mut' directly; pass it as a local parameter instead",
+             "references to mutable statics can easily cause aliasing bugs and data races");
+}
+
+void OwnershipDiagnostics::emitCallBorrowConflict(const Place& place,
+                                                    const std::string& kindA,
+                                                    const std::string& kindB,
+                                                    const std::string& fnName,
+                                                    uint32_t line, uint32_t col, uint32_t len) {
+    pushDiag("O108",
+             "cannot borrow '" + place.toString() + "' as " + kindA + " and " + kindB + " in the same call to '" + fnName + "'",
+             line, col, len,
+             CodeGenSeverity::Error,
+             "bind one argument to a separate value or copy it before calling '" + fnName + "'",
+             "passing overlapping mutable and shared borrows to the same call violates aliasing safety");
+}
+
+void OwnershipDiagnostics::emitUnsafeExternCall(const std::string& fnName,
+                                                  uint32_t line, uint32_t col, uint32_t len) {
+    pushDiag("O109",
+             "call to extern function '" + fnName + "' is unsafe and requires an 'unsafe' block",
+             line, col, len,
+             CodeGenSeverity::Error,
+             "wrap the call inside 'unsafe { ... }' or mark the enclosing function 'unsafe do'",
+             "foreign C functions cannot be verified by the Stobx borrow checker");
+}
+
 std::vector<std::string> OwnershipDiagnostics::formatAll() const {
     std::vector<std::string> out;
     out.reserve(diags_.size());

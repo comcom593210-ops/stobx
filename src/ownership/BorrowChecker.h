@@ -82,6 +82,8 @@ public:
 
     BorrowSnapshot snapshot() const;
     void restore(const BorrowSnapshot& snap);
+    // Polonius-style flow-sensitive merge of active loans from sibling branches.
+    void mergeBranches(const std::vector<BorrowSnapshot>& branchSnaps);
 
 private:
     static bool placesOverlap(const Place& a, const Place& b);

@@ -273,6 +273,7 @@ public:
     void visit(stobx::WhileASTNode& node) override;
     void visit(stobx::ForASTNode& node) override;
     void visit(stobx::LoopASTNode& node) override;
+ void visit(stobx::UnsafeBlockASTNode& node) override;
     void visit(stobx::BreakASTNode& node) override;
     void visit(stobx::ContinueASTNode& node) override;
     void visit(stobx::ParameterASTNode& node) override;
