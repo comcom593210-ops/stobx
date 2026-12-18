@@ -1450,6 +1450,93 @@ void CodeGen::pushScope() {
     }
 }
 
+void CodeGen::emitRecursiveDropValue(llvm::Value* valPtr, const TypeInfo& ty, std::unordered_set<std::string>& visiting, const char* tagPrefix) {
+    if (!valPtr || !valPtr->getType()->isPointerTy()) return;
+    if (!currentFunction || !builder || !builder->GetInsertBlock() || builder->GetInsertBlock()->getTerminator()) return;
+    if (ty.isPointer()) return;
+
+    if (ty.isListType()) {
+        llvm::StructType* listStructTy = llvm::StructType::get(
+            context, {getPtrType(), getInt64Type(), getInt64Type()}
+        );
+        llvm::FunctionCallee freeFn = module->getOrInsertFunction(
+            "free", llvm::FunctionType::get(getVoidType(), {getPtrType()}, false)
+        );
+        const std::string pfx(tagPrefix ? tagPrefix : "autodrop");
+        llvm::Value* dPtr = builder->CreateStructGEP(listStructTy, valPtr, 0, pfx + ".data.ptr");
+        llvm::Value* lPtr = builder->CreateStructGEP(listStructTy, valPtr, 1, pfx + ".len.ptr");
+        llvm::Value* cPtr = builder->CreateStructGEP(listStructTy, valPtr, 2, pfx + ".cap.ptr");
+        llvm::Value* dataPtr = builder->CreateLoad(getPtrType(), dPtr, pfx + ".data");
+        llvm::Value* isNull = builder->CreateIsNull(dataPtr, pfx + ".isnull");
+        llvm::BasicBlock* freeBB = llvm::BasicBlock::Create(context, pfx + ".free", currentFunction);
+        llvm::BasicBlock* doneBB = llvm::BasicBlock::Create(context, pfx + ".done", currentFunction);
+        builder->CreateCondBr(isNull, doneBB, freeBB);
+        builder->SetInsertPoint(freeBB);
+        builder->CreateCall(freeFn, {dataPtr});
+        builder->CreateStore(llvm::ConstantPointerNull::get(getPtrType()), dPtr);
+        builder->CreateStore(llvm::ConstantInt::get(getInt64Type(), 0), lPtr);
+        builder->CreateStore(llvm::ConstantInt::get(getInt64Type(), 0), cPtr);
+        builder->CreateBr(doneBB);
+        builder->SetInsertPoint(doneBB);
+        return;
+    }
+
+    if (ty.kind == TypeInfo::Kind::Struct && !ty.name.empty()) {
+        if (visiting.count(ty.name) != 0) return;
+        auto it = structLayouts.find(ty.name);
+        if (it == structLayouts.end() && structLayoutAliases.count(ty.name)) {
+            it = structLayouts.find(structLayoutAliases.at(ty.name));
+        }
+        if (it == structLayouts.end() || it->second.isUnion || !it->second.llvmStructType) return;
+        const StructLayoutInfo& sl = it->second;
+        visiting.insert(ty.name);
+        for (unsigned i = 0; i < sl.fieldTypes.size(); ++i) {
+            const TypeInfo& fTy = sl.fieldTypes[i];
+            if (fTy.isPointer()) continue;
+            if (!fTy.isListType() && fTy.kind != TypeInfo::Kind::Struct) continue;
+            llvm::Value* fieldPtr = builder->CreateStructGEP(sl.llvmStructType, valPtr, i, "autodrop.field");
+            emitRecursiveDropValue(fieldPtr, fTy, visiting, tagPrefix);
+        }
+        visiting.erase(ty.name);
+    }
+}
+
+void CodeGen::emitMoveZeroValue(llvm::Value* valPtr, const TypeInfo& ty, std::unordered_set<std::string>& visiting) {
+    if (!valPtr || !valPtr->getType()->isPointerTy()) return;
+    if (!currentFunction || !builder || !builder->GetInsertBlock() || builder->GetInsertBlock()->getTerminator()) return;
+    if (ty.isPointer()) return;
+    if (ty.isListType()) {
+        llvm::StructType* listStructTy = llvm::StructType::get(
+            context, {getPtrType(), getInt64Type(), getInt64Type()}
+        );
+        llvm::Value* dPtr = builder->CreateStructGEP(listStructTy, valPtr, 0, "move.zero.data");
+        llvm::Value* lPtr = builder->CreateStructGEP(listStructTy, valPtr, 1, "move.zero.len");
+        llvm::Value* cPtr = builder->CreateStructGEP(listStructTy, valPtr, 2, "move.zero.cap");
+        builder->CreateStore(llvm::ConstantPointerNull::get(getPtrType()), dPtr);
+        builder->CreateStore(llvm::ConstantInt::get(getInt64Type(), 0), lPtr);
+        builder->CreateStore(llvm::ConstantInt::get(getInt64Type(), 0), cPtr);
+        return;
+    }
+    if (ty.kind == TypeInfo::Kind::Struct && !ty.name.empty()) {
+        if (visiting.count(ty.name) != 0) return;
+        auto it = structLayouts.find(ty.name);
+        if (it == structLayouts.end() && structLayoutAliases.count(ty.name)) {
+            it = structLayouts.find(structLayoutAliases.at(ty.name));
+        }
+        if (it == structLayouts.end() || it->second.isUnion || !it->second.llvmStructType) return;
+        const StructLayoutInfo& sl = it->second;
+        visiting.insert(ty.name);
+        for (unsigned i = 0; i < sl.fieldTypes.size(); ++i) {
+            const TypeInfo& fTy = sl.fieldTypes[i];
+            if (fTy.isPointer()) continue;
+            if (!fTy.isListType() && fTy.kind != TypeInfo::Kind::Struct) continue;
+            llvm::Value* fieldPtr = builder->CreateStructGEP(sl.llvmStructType, valPtr, i, "move.zero.field");
+            emitMoveZeroValue(fieldPtr, fTy, visiting);
+        }
+        visiting.erase(ty.name);
+    }
+}
+
 void CodeGen::popScope() {
     if (!scopeDecayedArrayKeys.empty()) {
         for (const llvm::Value* keyPtr : scopeDecayedArrayKeys.back()) {
@@ -1457,6 +1544,45 @@ void CodeGen::popScope() {
         }
         scopeDecayedArrayKeys.pop_back();
     }
+        if (!scopes.empty() && scopes.size() > 1 && currentFunction && builder &&
+        builder->GetInsertBlock() && !builder->GetInsertBlock()->getTerminator()) {
+        llvm::StructType* listStructTy = llvm::StructType::get(
+            context, {getPtrType(), getInt64Type(), getInt64Type()}
+        );
+        llvm::FunctionCallee freeFn = module->getOrInsertFunction(
+            "free", llvm::FunctionType::get(getVoidType(), {getPtrType()}, false)
+        );
+        for (const auto& kv : scopes.back()) {
+            const VarBinding& b = kv.second;
+            if (!b.isStackLocal || b.isStatic || b.isExtern) continue;
+            if (b.typeInfo.isPointer()) continue;
+            if (!b.typeInfo.isListType() && b.typeInfo.kind != TypeInfo::Kind::Struct) continue;
+            if (!b.pointer || !b.pointer->getType()->isPointerTy()) continue;
+            std::unordered_set<std::string> visiting;
+            emitRecursiveDropValue(b.pointer, b.typeInfo, visiting, "autodrop");
+            continue;
+
+            llvm::Value* dataPtrField = builder->CreateStructGEP(listStructTy, b.pointer, 0, "autodrop.data.ptr");
+            llvm::Value* lenPtrField  = builder->CreateStructGEP(listStructTy, b.pointer, 1, "autodrop.len.ptr");
+            llvm::Value* capPtrField  = builder->CreateStructGEP(listStructTy, b.pointer, 2, "autodrop.cap.ptr");
+            llvm::Value* dataPtr = builder->CreateLoad(getPtrType(), dataPtrField, "autodrop.data");
+            llvm::Value* isNull = builder->CreateIsNull(dataPtr, "autodrop.isnull");
+
+            llvm::BasicBlock* freeBB = llvm::BasicBlock::Create(context, "autodrop.free", currentFunction);
+            llvm::BasicBlock* doneBB = llvm::BasicBlock::Create(context, "autodrop.done", currentFunction);
+            builder->CreateCondBr(isNull, doneBB, freeBB);
+
+            builder->SetInsertPoint(freeBB);
+            builder->CreateCall(freeFn, {dataPtr});
+            builder->CreateStore(llvm::ConstantPointerNull::get(getPtrType()), dataPtrField);
+            builder->CreateStore(llvm::ConstantInt::get(getInt64Type(), 0), lenPtrField);
+            builder->CreateStore(llvm::ConstantInt::get(getInt64Type(), 0), capPtrField);
+            builder->CreateBr(doneBB);
+
+            builder->SetInsertPoint(doneBB);
+        }
+    }
+
     if (!scopes.empty()) {
         scopes.pop_back();
     }
@@ -3916,7 +4042,7 @@ void CodeGen::emitFunctionBody(
             } else {
                 builder->CreateRet(llvm::ConstantInt::get(getInt32Type(), 0, true));
             }
-        } else if (currentFunctionIsVoid) {
+        } else    if (currentFunctionIsVoid) {
             builder->CreateRetVoid();
         } else {
             reportErrorAt("C005", "Non-void function '" + symbolName + "' reaches end without returning a value", node.span);
@@ -4520,6 +4646,36 @@ void CodeGen::visit(StructLiteralASTNode& node) {
             emitAggregateCopy(fieldPtr, val, expectedLLVM, f.span);
         } else if (val) {
             builder->CreateStore(val, fieldPtr);
+        }
+        if (f.value && !expectedTy.isPointer() && (expectedTy.isListType() || expectedTy.kind == TypeInfo::Kind::Struct)) {
+            if (auto* srcVar = dynamic_cast<VariableASTNode*>(f.value.get())) {
+                if (VarBinding* srcB = lookupVariable(srcVar->name)) {
+                    if (srcB->pointer && !srcB->typeInfo.isPointer()) {
+                        std::unordered_set<std::string> visiting;
+                        emitMoveZeroValue(srcB->pointer, srcB->typeInfo, visiting);
+                    }
+                }
+            }
+        }
+        if (f.value && !expectedTy.isPointer() && (expectedTy.isListType() || expectedTy.kind == TypeInfo::Kind::Struct)) {
+            if (auto* srcVar = dynamic_cast<VariableASTNode*>(f.value.get())) {
+                if (VarBinding* srcB = lookupVariable(srcVar->name)) {
+                    if (srcB->pointer && !srcB->typeInfo.isPointer()) {
+                        std::unordered_set<std::string> visiting;
+                        emitMoveZeroValue(srcB->pointer, srcB->typeInfo, visiting);
+                    }
+                }
+            }
+        }
+        if (f.value && !expectedTy.isPointer() && (expectedTy.isListType() || expectedTy.kind == TypeInfo::Kind::Struct)) {
+            if (auto* srcVar = dynamic_cast<VariableASTNode*>(f.value.get())) {
+                if (VarBinding* srcB = lookupVariable(srcVar->name)) {
+                    if (srcB->pointer && !srcB->typeInfo.isPointer()) {
+                        std::unordered_set<std::string> visiting;
+                        emitMoveZeroValue(srcB->pointer, srcB->typeInfo, visiting);
+                    }
+                }
+            }
         }
     }
 
@@ -5471,7 +5627,7 @@ void CodeGen::visit(FunctionCallASTNode& node) {
 void CodeGen::visit(UnaryASTNode& node) {
     if (!requireInsertBlock(node.span, "visit(UnaryASTNode)")) return;
 
-    if (node.op == "&") {
+    if (node.op == "&" || node.op == "&mut") {
         TypeInfo ptrTy;
         bool isMut = false;
         llvm::Value* addr = generateAddressOfExpression(node.operand.get(), &ptrTy, &isMut);
@@ -6061,7 +6217,23 @@ void CodeGen::visit(AssignmentASTNode& node) {
         consumeTempString(rhsVal);
         llvm::Value* coerced = castValueToType(rhsVal, rhsTy, b->typeInfo, node.span);
         consumeTempString(coerced);
+        const bool isOwnedAssign = !b->typeInfo.isPointer() &&
+            (b->typeInfo.isListType() || b->typeInfo.kind == TypeInfo::Kind::Struct);
+        auto* srcAssignVar = dynamic_cast<VariableASTNode*>(node.value.get());
+        const bool isSelfAssign = (srcAssignVar && srcAssignVar->name == varNode->name);
+        if (isOwnedAssign && !isSelfAssign) {
+            std::unordered_set<std::string> dropVisiting;
+            emitRecursiveDropValue(b->pointer, b->typeInfo, dropVisiting, "assigndrop");
+        }
         builder->CreateStore(coerced, b->pointer);
+        if (isOwnedAssign && !isSelfAssign && srcAssignVar) {
+            if (VarBinding* srcB = lookupVariable(srcAssignVar->name)) {
+                if (srcB->pointer && !srcB->typeInfo.isPointer()) {
+                    std::unordered_set<std::string> zeroVisiting;
+                    emitMoveZeroValue(srcB->pointer, srcB->typeInfo, zeroVisiting);
+                }
+            }
+        }
         lastTypeInfo = b->typeInfo;
         lastValue = coerced;
         lastValueIsPointer = b->typeInfo.isPointer() || b->typeInfo.isStringType();
@@ -6771,6 +6943,17 @@ void CodeGen::visit(BreakASTNode& node) {
         reportErrorAt("C014", "'break' statement outside of any loop", node.span);
         return;
     }
+    if (!scopes.empty() && scopes.size() > 1) {
+        for (const auto& kv : scopes.back()) {
+            const VarBinding& b = kv.second;
+            if (!b.isStackLocal || b.isStatic || b.isExtern) continue;
+            if (b.typeInfo.isPointer()) continue;
+            if (!b.typeInfo.isListType() && b.typeInfo.kind != TypeInfo::Kind::Struct) continue;
+            if (!b.pointer || !b.pointer->getType()->isPointerTy()) continue;
+            std::unordered_set<std::string> visiting;
+            emitRecursiveDropValue(b.pointer, b.typeInfo, visiting, "loopdrop");
+        }
+    }
     builder->CreateBr(loopStack.back().breakBlock);
     llvm::BasicBlock* deadBB = llvm::BasicBlock::Create(context, "break.dead", currentFunction);
     builder->SetInsertPoint(deadBB);
@@ -6781,6 +6964,17 @@ void CodeGen::visit(ContinueASTNode& node) {
     if (loopStack.empty()) {
         reportErrorAt("C014", "'continue' statement outside of any loop", node.span);
         return;
+    }
+    if (!scopes.empty() && scopes.size() > 1) {
+        for (const auto& kv : scopes.back()) {
+            const VarBinding& b = kv.second;
+            if (!b.isStackLocal || b.isStatic || b.isExtern) continue;
+            if (b.typeInfo.isPointer()) continue;
+            if (!b.typeInfo.isListType() && b.typeInfo.kind != TypeInfo::Kind::Struct) continue;
+            if (!b.pointer || !b.pointer->getType()->isPointerTy()) continue;
+            std::unordered_set<std::string> visiting;
+            emitRecursiveDropValue(b.pointer, b.typeInfo, visiting, "loopdrop");
+        }
     }
     builder->CreateBr(loopStack.back().continueBlock);
     llvm::BasicBlock* deadBB = llvm::BasicBlock::Create(context, "continue.dead", currentFunction);
@@ -6874,7 +7068,34 @@ void CodeGen::visit(VariableDeclarationASTNode& node) {
             llvm::Value* coerced = castValueToType(rhsVal, rhsTy, varTy, node.span);
             consumeTempString(coerced);
             builder->CreateStore(coerced, allocaPtr);
-        }
+            if (!varTy.isPointer() && (varTy.isListType() || varTy.kind == TypeInfo::Kind::Struct)) {
+                if (auto* srcVar = dynamic_cast<VariableASTNode*>(node.value.get())) {
+                    if (VarBinding* srcB = lookupVariable(srcVar->name)) {
+                        if (srcB->pointer && !srcB->typeInfo.isPointer()) {
+                            std::unordered_set<std::string> visiting;
+                            emitMoveZeroValue(srcB->pointer, srcB->typeInfo, visiting);
+                        }
+                    }
+                }
+            }
+            if (false)
+                if (auto* srcVar = dynamic_cast<VariableASTNode*>(node.value.get())) {
+                    if (VarBinding* srcB = lookupVariable(srcVar->name)) {
+                        if (srcB->pointer && srcB->typeInfo.isListType() && !srcB->typeInfo.isPointer()) {
+                            llvm::StructType* listStructTy = llvm::StructType::get(
+                                context, {getPtrType(), getInt64Type(), getInt64Type()}
+                            );
+                            llvm::Value* dPtr = builder->CreateStructGEP(listStructTy, srcB->pointer, 0, "move.zero.data");
+                            llvm::Value* lPtr = builder->CreateStructGEP(listStructTy, srcB->pointer, 1, "move.zero.len");
+                            llvm::Value* cPtr = builder->CreateStructGEP(listStructTy, srcB->pointer, 2, "move.zero.cap");
+                            builder->CreateStore(llvm::ConstantPointerNull::get(getPtrType()), dPtr);
+                            builder->CreateStore(llvm::ConstantInt::get(getInt64Type(), 0), lPtr);
+                            builder->CreateStore(llvm::ConstantInt::get(getInt64Type(), 0), cPtr);
+                        }
+                    }
+                }
+            }
+        
     } else {
         if (varTy.isArray && varTy.pointerDepth == 0) {
             emitZeroArray(allocaPtr, varTy, node.span);
@@ -6902,7 +7123,48 @@ void CodeGen::visit(VariableDeclarationASTNode& node) {
 
 void CodeGen::visit(ReturnASTNode& node) {
     if (!requireInsertBlock(node.span, "visit(ReturnASTNode)")) return;
-    auto setDeadAfterReturn = [&]() {
+ auto emitDropsBeforeReturn = [&](const std::string& skipVar) {
+        if (!currentFunction || !builder || !builder->GetInsertBlock() ||
+            builder->GetInsertBlock()->getTerminator()) {
+            return;
+        }
+        llvm::StructType* listStructTy = llvm::StructType::get(
+            context, {getPtrType(), getInt64Type(), getInt64Type()}
+        );
+        llvm::FunctionCallee freeFn = module->getOrInsertFunction(
+            "free", llvm::FunctionType::get(getVoidType(), {getPtrType()}, false)
+        );
+        for (int si = static_cast<int>(scopes.size()) - 1; si >= 1; --si) {
+            for (const auto& kv : scopes[si]) {
+                if (!skipVar.empty() && kv.first == skipVar) continue;
+                const VarBinding& b = kv.second;
+                if (!b.isStackLocal || b.isStatic || b.isExtern) continue;
+                if (b.typeInfo.isPointer()) continue;
+                if (!b.typeInfo.isListType() && b.typeInfo.kind != TypeInfo::Kind::Struct) continue;
+                if (!b.pointer || !b.pointer->getType()->isPointerTy()) continue;
+                std::unordered_set<std::string> visiting;
+                emitRecursiveDropValue(b.pointer, b.typeInfo, visiting, "retdrop");
+                continue;
+                llvm::Value* dPtr = builder->CreateStructGEP(listStructTy, b.pointer, 0, "retdrop.data.ptr");
+                llvm::Value* lPtr = builder->CreateStructGEP(listStructTy, b.pointer, 1, "retdrop.len.ptr");
+                llvm::Value* cPtr = builder->CreateStructGEP(listStructTy, b.pointer, 2, "retdrop.cap.ptr");
+                llvm::Value* dataPtr = builder->CreateLoad(getPtrType(), dPtr, "retdrop.data");
+                llvm::Value* isNull = builder->CreateIsNull(dataPtr, "retdrop.isnull");
+                llvm::BasicBlock* freeBB = llvm::BasicBlock::Create(context, "retdrop.free", currentFunction);
+                llvm::BasicBlock* doneBB = llvm::BasicBlock::Create(context, "retdrop.done", currentFunction);
+                builder->CreateCondBr(isNull, doneBB, freeBB);
+                builder->SetInsertPoint(freeBB);
+                builder->CreateCall(freeFn, {dataPtr});
+                builder->CreateStore(llvm::ConstantPointerNull::get(getPtrType()), dPtr);
+                builder->CreateStore(llvm::ConstantInt::get(getInt64Type(), 0), lPtr);
+                builder->CreateStore(llvm::ConstantInt::get(getInt64Type(), 0), cPtr);
+                builder->CreateBr(doneBB);
+                builder->SetInsertPoint(doneBB);
+            }
+        }
+    };
+
+     auto setDeadAfterReturn = [&]() {
         if (currentFunction) {
             llvm::BasicBlock* deadBB = llvm::BasicBlock::Create(context, "ret.dead", currentFunction);
             builder->SetInsertPoint(deadBB);
@@ -6915,7 +7177,8 @@ void CodeGen::visit(ReturnASTNode& node) {
             generateExpression(node.value.get());
         }
         llvm::Type* rt = currentFunction ? currentFunction->getReturnType() : nullptr;
-        if (rt && rt->isIntegerTy()) builder->CreateRet(llvm::ConstantInt::get(rt, 0));
+        emitDropsBeforeReturn("");
+ if (rt && rt->isIntegerTy()) builder->CreateRet(llvm::ConstantInt::get(rt, 0));
         else builder->CreateRetVoid();
         setDeadAfterReturn();
         return;
@@ -6994,7 +7257,10 @@ void CodeGen::visit(ReturnASTNode& node) {
         reportErrorAt("C010", "Cannot return pointer to local stack variable", node.span);
     }
 
-    builder->CreateRet(coerced);
+    std::string retSkip;
+ if (auto* rv = dynamic_cast<VariableASTNode*>(node.value.get())) retSkip = rv->name;
+ emitDropsBeforeReturn(retSkip);
+ builder->CreateRet(coerced);
     setDeadAfterReturn();
 }
 

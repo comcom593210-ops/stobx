@@ -9,6 +9,7 @@ include_directories(
     ${LLVM_INCLUDE_DIRS}
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/src/auto_correction
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/ownership
 )
 separate_arguments(LLVM_DEFINITIONS_LIST NATIVE_COMMAND ${LLVM_DEFINITIONS})
 add_definitions(${LLVM_DEFINITIONS_LIST})
@@ -27,6 +28,12 @@ add_executable(stobx_llvm
     src/auto_correction/DiagnosticEngine.cpp
     src/auto_correction/CorrectionEngine.cpp
     src/auto_correction/DiagnosticCatalog.cpp
+    src/ownership/OwnershipTypes.cpp
+    src/ownership/OwnershipDiagnostics.cpp
+    src/ownership/MoveTracker.cpp
+    src/ownership/OwnershipChecker.cpp
+    src/ownership/BorrowChecker.cpp
+    src/ownership/DropElaborator.cpp
 )
 
 llvm_map_components_to_libnames(llvm_libs
@@ -39,3 +46,4 @@ llvm_map_components_to_libnames(llvm_libs
 target_link_libraries(stobx_llvm
     ${llvm_libs}
 )
+

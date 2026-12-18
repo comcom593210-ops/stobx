@@ -2056,7 +2056,7 @@ void SemanticAnalyzer::visit(FunctionCallASTNode& node) {
 }
 }
 void SemanticAnalyzer::visit(UnaryASTNode& node) {
-    if (node.op == "&") {
+    if (node.op == "&" || node.op == "&mut") {
         bool opLVal = false;
         bool opMut = false;
         TypeInfo opTy = evalExpr(node.operand.get(), nullptr, &opLVal, &opMut);

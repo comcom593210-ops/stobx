@@ -6,6 +6,7 @@
 #include "Parser.h"
 #include "SP.h"
 #include "SemanticAnalyzer.h"
+#include "ownership/OwnershipChecker.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -343,6 +344,14 @@ int main(int argc, char* argv[]) {
                 std::cerr << err << "\n";
             }
         }
+stobx::ownership::OwnershipChecker ownershipChecker;
+ownershipChecker.analyze(ast.get(), opts.inputPath, sourceCode);
+if (ownershipChecker.hasErrors()) {
+    for (const auto& err : ownershipChecker.getFormattedDiagnostics()) {
+        std::cerr << err << "\n";
+    }
+    return 1;
+}
 
         const std::filesystem::path inputFsPath(opts.inputPath);
         const std::filesystem::path stemName = inputFsPath.stem();

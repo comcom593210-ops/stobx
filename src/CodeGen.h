@@ -503,6 +503,8 @@ private:
 
     void pushScope();
     void popScope();
+ void emitRecursiveDropValue(llvm::Value* valPtr, const TypeInfo& ty, std::unordered_set<std::string>& visiting, const char* tagPrefix);
+    void emitMoveZeroValue(llvm::Value* valPtr, const TypeInfo& ty, std::unordered_set<std::string>& visiting);
     bool declareVariable(const std::string& name, VarBinding binding, const std::string& globalKey = {});
     VarBinding* lookupVariable(const std::string& name);
 

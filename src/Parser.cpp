@@ -1549,12 +1549,14 @@ std::unique_ptr<ASTNode> Parser::parseUnary() {
 
     if (match(TokenType::AMPERSAND)) {
         const Token opTok = previousToken();
+        const bool isMutBorrow = match(TokenType::MUT);
+
         auto operand = parseUnary();
         if (!operand) {
             return nullptr;
         }
         const Span opSpan = operand->span;
-        auto node = std::make_unique<UnaryASTNode>("&", std::move(operand));
+        auto node = std::make_unique<UnaryASTNode>(isMutBorrow ? "&mut" : "&", std::move(operand));
         node->span = Span::merge(tokenSpan(opTok), opSpan);
         return node;
     }
