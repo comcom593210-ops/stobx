@@ -217,6 +217,299 @@ void resolveFileImports(
 
 } // namespace
 
+
+#include <unordered_map>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace stobx_pre {
+using namespace stobx;
+
+struct MacroDef {
+    std::vector<std::string> params;
+    std::vector<Token> body;
+};
+
+struct ComptimeVal {
+    bool isBool = false;
+    int64_t i = 0;
+    bool b = false;
+};
+
+static std::vector<Token> expandMacros(const std::vector<Token>& in, std::string_view src,
+                                       std::unordered_map<std::string, MacroDef>& macros,
+                                       int depth,
+                                       std::string& err) {
+    if (depth > 64) {
+        err = "error[M002]: macro recursion limit exceeded";
+        return in;
+    }
+    std::vector<Token> out;
+    size_t i = 0;
+    while (i < in.size()) {
+        // macro name(p1, p2) { body }
+        if (in[i].type == TokenType::MACRO && depth == 0) {
+            if (i + 2 >= in.size() || in[i + 1].type != TokenType::IDENTIFIER ||
+                in[i + 2].type != TokenType::LPAREN) {
+                err = "error[M001]: expected 'macro name(params) { body }'";
+                return out;
+            }
+            std::string mname = std::string(in[i + 1].text(src));
+            size_t j = i + 3;
+            MacroDef def;
+            while (j < in.size() && in[j].type != TokenType::RPAREN) {
+                if (in[j].type == TokenType::IDENTIFIER) {
+                    def.params.push_back(std::string(in[j].text(src)));
+                } else if (in[j].type != TokenType::COMMA) {
+                    err = "error[M001]: invalid macro parameter '" + std::string(in[j].text(src)) + "'";
+                    return out;
+                }
+                ++j;
+            }
+            if (j >= in.size() || in[j].type != TokenType::RPAREN) {
+                err = "error[M001]: expected ')' in macro declaration";
+                return out;
+            }
+            ++j;
+            if (j >= in.size() || in[j].type != TokenType::LBRACE) {
+                err = "error[M001]: expected '{' in macro body";
+                return out;
+            }
+            ++j;
+            int braceDepth = 1;
+            while (j < in.size() && braceDepth > 0) {
+                if (in[j].type == TokenType::LBRACE) ++braceDepth;
+                else if (in[j].type == TokenType::RBRACE) --braceDepth;
+                if (braceDepth > 0) def.body.push_back(in[j]);
+                ++j;
+            }
+            if (braceDepth != 0) {
+                err = "error[M001]: unclosed '{' in macro body";
+                return out;
+            }
+            macros[mname] = std::move(def);
+            i = j;
+            continue;
+        }
+        // macro invocation: name!(arg1, arg2)
+        if (in[i].type == TokenType::IDENTIFIER &&
+            i + 2 < in.size() &&
+            in[i + 1].type == TokenType::BANG &&
+            in[i + 2].type == TokenType::LPAREN) {
+            auto it = macros.find(std::string(in[i].text(src)));
+            if (it != macros.end()) {
+                const MacroDef& def = it->second;
+                std::vector<std::vector<Token>> args;
+                std::vector<Token> cur;
+                size_t j = i + 3;
+                int pDepth = 1, bDepth = 0, cDepth = 0;
+                while (j < in.size() && pDepth > 0) {
+                    auto t = in[j].type;
+                    if (t == TokenType::LPAREN) ++pDepth;
+                    else if (t == TokenType::RPAREN) --pDepth;
+                    else if (t == TokenType::LBRACKET) ++bDepth;
+                    else if (t == TokenType::RBRACKET) --bDepth;
+                    else if (t == TokenType::LBRACE) ++cDepth;
+                    else if (t == TokenType::RBRACE) --cDepth;
+                    if (pDepth == 1 && bDepth == 0 && cDepth == 0 && t == TokenType::COMMA) {
+                        args.push_back(std::move(cur));
+                        cur.clear();
+                    } else if (pDepth > 0) {
+                        cur.push_back(in[j]);
+                    }
+                    ++j;
+                }
+                if (!cur.empty() || !args.empty()) args.push_back(std::move(cur));
+                if (args.size() != def.params.size()) {
+                    err = "error[M003]: macro '" + std::string(in[i].text(src)) + "' expected " +
+                          std::to_string(def.params.size()) + " args, got " +
+                          std::to_string(args.size());
+                    return out;
+                }
+                std::unordered_map<std::string, std::vector<Token>> bind;
+                for (size_t k = 0; k < def.params.size(); ++k) {
+                    bind[def.params[k]] = args[k];
+                }
+                std::vector<Token> sub;
+                for (const auto& bt : def.body) {
+                    if (bt.type == TokenType::IDENTIFIER) {
+                        auto bi = bind.find(std::string(bt.text(src)));
+                        if (bi != bind.end()) {
+                            for (const auto& at : bi->second) sub.push_back(at);
+                            continue;
+                        }
+                    }
+                    sub.push_back(bt);
+                }
+                auto expanded = expandMacros(sub, src, macros, depth + 1, err);
+                if (!err.empty()) return out;
+                for (auto& et : expanded) out.push_back(std::move(et));
+                i = j;
+                continue;
+            }
+        }
+        out.push_back(in[i]);
+        ++i;
+    }
+    return out;
+}
+
+class ComptimeEval {
+public:
+    ComptimeEval(const std::vector<Token>& t, std::string_view s) : toks_(t), src_(s) {}
+    ComptimeVal eval() {
+        ComptimeVal v = parseOr();
+        if (pos_ != toks_.size()) throw std::runtime_error("unexpected token in comptime: " + std::string(toks_[pos_].text(src_)));
+        return v;
+    }
+private:
+    const std::vector<Token>& toks_; std::string_view src_;
+    size_t pos_ = 0;
+    bool match(TokenType t) {
+        if (pos_ < toks_.size() && toks_[pos_].type == t) { ++pos_; return true; }
+        return false;
+    }
+    TokenType peek() const { return pos_ < toks_.size() ? toks_[pos_].type : TokenType::RPAREN; }
+    int64_t asInt(const ComptimeVal& v) const { return v.isBool ? (v.b ? 1 : 0) : v.i; }
+    bool asBool(const ComptimeVal& v) const { return v.isBool ? v.b : (v.i != 0); }
+    ComptimeVal parseOr() {
+        auto v = parseAnd();
+        while (match(TokenType::OR)) { auto r = parseAnd(); v = {true, 0, asBool(v) || asBool(r)}; }
+        return v;
+    }
+    ComptimeVal parseAnd() {
+        auto v = parseEq();
+        while (match(TokenType::AND)) { auto r = parseEq(); v = {true, 0, asBool(v) && asBool(r)}; }
+        return v;
+    }
+    ComptimeVal parseEq() {
+        auto v = parseRel();
+        while (true) {
+            if (match(TokenType::EQUAL_EQUAL)) { auto r = parseRel(); v = {true, 0, asInt(v) == asInt(r)}; }
+            else if (match(TokenType::NOT_EQUAL)) { auto r = parseRel(); v = {true, 0, asInt(v) != asInt(r)}; }
+            else break;
+        }
+        return v;
+    }
+    ComptimeVal parseRel() {
+        auto v = parseAdd();
+        while (true) {
+            if (match(TokenType::LESS)) { auto r = parseAdd(); v = {true, 0, asInt(v) < asInt(r)}; }
+            else if (match(TokenType::LESS_EQUAL)) { auto r = parseAdd(); v = {true, 0, asInt(v) <= asInt(r)}; }
+            else if (match(TokenType::GREATER)) { auto r = parseAdd(); v = {true, 0, asInt(v) > asInt(r)}; }
+            else if (match(TokenType::GREATER_EQUAL)) { auto r = parseAdd(); v = {true, 0, asInt(v) >= asInt(r)}; }
+            else break;
+        }
+        return v;
+    }
+    ComptimeVal parseAdd() {
+        auto v = parseMul();
+        while (true) {
+            if (match(TokenType::PLUS)) { auto r = parseMul(); v = {false, asInt(v) + asInt(r), false}; }
+            else if (match(TokenType::MINUS)) { auto r = parseMul(); v = {false, asInt(v) - asInt(r), false}; }
+            else break;
+        }
+        return v;
+    }
+    ComptimeVal parseMul() {
+        auto v = parseUnary();
+        while (true) {
+            if (match(TokenType::MULTIPLY)) { auto r = parseUnary(); v = {false, asInt(v) * asInt(r), false}; }
+            else if (match(TokenType::DIVIDE)) {
+                auto r = parseUnary();
+                int64_t d = asInt(r);
+                if (d == 0) throw std::runtime_error("division by zero in comptime");
+                v = {false, asInt(v) / d, false};
+            } else if (match(TokenType::MODULO)) {
+                auto r = parseUnary();
+                int64_t d = asInt(r);
+                if (d == 0) throw std::runtime_error("modulo by zero in comptime");
+                v = {false, asInt(v) % d, false};
+            } else break;
+        }
+        return v;
+    }
+    ComptimeVal parseUnary() {
+        if (match(TokenType::MINUS)) { auto r = parseUnary(); return {false, -asInt(r), false}; }
+        if (match(TokenType::PLUS)) { auto r = parseUnary(); return {false, asInt(r), false}; }
+        if (match(TokenType::BANG) || match(TokenType::NOT)) { auto r = parseUnary(); return {true, 0, !asBool(r)}; }
+        return parsePrimary();
+    }
+    ComptimeVal parsePrimary() {
+        if (pos_ >= toks_.size()) throw std::runtime_error("unexpected end of comptime expression");
+        const Token& tk = toks_[pos_++];
+        if (tk.type == TokenType::NUMBER) return {false, std::stoll(std::string(tk.text(src_))), false};
+        if (tk.type == TokenType::HEX_LITERAL) return {false, std::stoll(std::string(tk.text(src_)), nullptr, 16), false};
+        if (tk.type == TokenType::BINARY_LITERAL) {
+            std::string s = std::string(tk.text(src_));
+            if (s.size() > 2 && s[0] == '0' && (s[1] == 'b' || s[1] == 'B')) s = s.substr(2);
+            return {false, std::stoll(s, nullptr, 2), false};
+        }
+        if (tk.type == TokenType::TRUE) return {true, 0, true};
+        if (tk.type == TokenType::FALSE) return {true, 0, false};
+        if (tk.type == TokenType::LPAREN) {
+            auto v = parseOr();
+            if (!match(TokenType::RPAREN)) throw std::runtime_error("expected ')' in comptime expression");
+            return v;
+        }
+        throw std::runtime_error("non-constant token in comptime: '" + std::string(tk.text(src_)) + "'");
+    }
+};
+
+static std::vector<Token> preprocessMacrosAndComptime(const std::vector<Token>& raw, std::string& source, std::string& err) {
+    std::unordered_map<std::string, MacroDef> macros;
+    auto expanded = expandMacros(raw, source, macros, 0, err);
+    if (!err.empty()) return expanded;
+
+    std::vector<Token> out;
+    size_t i = 0;
+    while (i < expanded.size()) {
+        if (expanded[i].type == TokenType::COMPTIME) {
+            if (i + 1 >= expanded.size() || expanded[i + 1].type != TokenType::LPAREN) {
+                err = "error[C010]: expected '(' after 'comptime'";
+                return out;
+            }
+            size_t j = i + 2;
+            int depth = 1;
+            std::vector<Token> exprToks;
+            while (j < expanded.size() && depth > 0) {
+                if (expanded[j].type == TokenType::LPAREN) ++depth;
+                else if (expanded[j].type == TokenType::RPAREN) --depth;
+                if (depth > 0) exprToks.push_back(expanded[j]);
+                ++j;
+            }
+            if (depth != 0) {
+                err = "error[C010]: unclosed '(' in comptime expression";
+                return out;
+            }
+            try {
+                ComptimeEval ev(exprToks, source);
+                ComptimeVal val = ev.eval();
+                Token res = expanded[i];
+                if (val.isBool) {
+                    res.type = val.b ? TokenType::TRUE : TokenType::FALSE;
+                    { std::string l = val.b ? "true" : "false"; res.offset = (uint32_t)source.size(); res.length = (uint32_t)l.size(); source += l + " "; }
+                } else {
+                    res.type = TokenType::NUMBER;
+                    { std::string l = std::to_string(val.i); res.offset = (uint32_t)source.size(); res.length = (uint32_t)l.size(); source += l + " "; }
+                }
+                out.push_back(res);
+            } catch (const std::exception& e) {
+                err = std::string("error[C011]: ") + e.what();
+                return out;
+            }
+            i = j;
+            continue;
+        }
+        out.push_back(expanded[i]);
+        ++i;
+    }
+    return out;
+}
+} // namespace stobx_pre
+
 int main(int argc, char* argv[]) {
     CliOptions opts;
     if (!parseCliArgs(argc, argv, opts)) {
@@ -239,6 +532,14 @@ int main(int argc, char* argv[]) {
         auto tokens = lexer.tokenize();
         if (lexer.hasErrors()) {
             return 1;
+        }
+        {
+            std::string preErr;
+            tokens = stobx_pre::preprocessMacrosAndComptime(tokens, sourceCode, preErr);
+            if (!preErr.empty()) {
+                std::cerr << preErr << std::endl;
+                return 1;
+            }
         }
 
         auto parser = std::make_unique<Parser>(tokens, sourceCode, opts.inputPath);

@@ -174,6 +174,98 @@ bool TypeOwnershipRegistry::needsDrop(const std::string& typeName,
     return classifyType(typeName, pointerDepth, isArray, isList, elementTypeName) == OwnershipTrait::NeedsDrop;
 }
 
+bool TypeOwnershipRegistry::checkThreadTraitImpl(const std::string& typeName,
+                                                 int pointerDepth,
+                                                 bool isArray,
+                                                 bool isList,
+                                                 const std::string& elementTypeName,
+                                                 bool checkSync,
+                                                 std::unordered_set<std::string>& visiting,
+                                                 std::string* outReason) const {
+    // Raw pointers/references are neither Send nor Sync by default (prevents data races).
+    if (pointerDepth > 0) {
+        if (outReason) {
+            *outReason = checkSync
+                ? "raw pointer/reference cannot be shared safely across threads"
+                : "raw pointer/reference cannot be sent safely across threads";
+        }
+        return false;
+    }
+
+    if (isList || isListTypeName(typeName)) {
+        if (!elementTypeName.empty()) {
+            return checkThreadTraitImpl(elementTypeName, 0, false, isListTypeName(elementTypeName), "", checkSync, visiting, outReason);
+        }
+        return true;
+    }
+
+    if (isArray && !elementTypeName.empty()) {
+        return checkThreadTraitImpl(elementTypeName, 0, false, isListTypeName(elementTypeName), "", checkSync, visiting, outReason);
+    }
+
+    const std::string resolved = resolveAlias(typeName);
+    if (resolved != typeName) {
+        auto it = aliases_.find(typeName);
+        if (it != aliases_.end()) {
+            return checkThreadTraitImpl(resolved,
+                                        pointerDepth + it->second.pointerDepth,
+                                        isArray || it->second.isArray,
+                                        isList || it->second.isList,
+                                        elementTypeName,
+                                        checkSync, visiting, outReason);
+        }
+    }
+
+    if (isBuiltinCopyName(resolved) || isKnownEnum(resolved)) {
+        return true;
+    }
+
+    if (visiting.count(resolved) != 0) {
+        return true;
+    }
+
+    const CompositeRecord* comp = findComposite(resolved);
+    if (!comp) {
+        return true;
+    }
+
+    visiting.insert(resolved);
+    for (const auto& field : comp->fields) {
+        std::string fieldReason;
+        if (!checkThreadTraitImpl(field.typeName, field.pointerDepth, field.isArray, field.isList,
+                                  field.elementTypeName, checkSync, visiting, &fieldReason)) {
+            if (outReason) {
+                *outReason = "field '" + resolved + "." + field.fieldName + "' is not " +
+                             std::string(checkSync ? "Sync" : "Send") + " (" + fieldReason + ")";
+            }
+            visiting.erase(resolved);
+            return false;
+        }
+    }
+    visiting.erase(resolved);
+    return true;
+}
+
+bool TypeOwnershipRegistry::isSend(const std::string& typeName,
+                                   int pointerDepth,
+                                   bool isArray,
+                                   bool isList,
+                                   const std::string& elementTypeName,
+                                   std::string* outReason) const {
+    std::unordered_set<std::string> visiting;
+    return checkThreadTraitImpl(typeName, pointerDepth, isArray, isList, elementTypeName, false, visiting, outReason);
+}
+
+bool TypeOwnershipRegistry::isSync(const std::string& typeName,
+                                   int pointerDepth,
+                                   bool isArray,
+                                   bool isList,
+                                   const std::string& elementTypeName,
+                                   std::string* outReason) const {
+    std::unordered_set<std::string> visiting;
+    return checkThreadTraitImpl(typeName, pointerDepth, isArray, isList, elementTypeName, true, visiting, outReason);
+}
+
 const char* ownershipTraitName(OwnershipTrait t) {
     switch (t) {
         case OwnershipTrait::Copy: return "Copy";

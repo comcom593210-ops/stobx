@@ -249,6 +249,7 @@ public:
     void visit(stobx::FieldAccessASTNode& node) override;
     void visit(stobx::IndexASTNode& node) override;
     void visit(stobx::TryASTNode& node) override;
+ void visit(stobx::AwaitASTNode& node) override;
     void visit(stobx::FunctionCallASTNode& node) override;
     void visit(stobx::UnaryASTNode& node) override;
     void visit(stobx::CastASTNode& node) override;
@@ -278,7 +279,8 @@ public:
     void visit(stobx::ContinueASTNode& node) override;
     void visit(stobx::ParameterASTNode& node) override;
     void visit(stobx::FunctionASTNode& node) override;
-    void visit(stobx::ImplBlockASTNode& node) override;
+    void visit(stobx::TraitDeclASTNode& node) override;
+ void visit(stobx::ImplBlockASTNode& node) override;
     void visit(stobx::VariableDeclarationASTNode& node) override;
     void visit(stobx::ReturnASTNode& node) override;
 

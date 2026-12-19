@@ -55,15 +55,18 @@ private:
     struct FnParamInfo {
         std::string name;
         std::string typeName;
-        OwnershipTrait trait = OwnershipTrait::Copy;
-        bool isSelf = false;
-        bool isPointer = false;
+ std::string lifetime;
+ OwnershipTrait trait = OwnershipTrait::Copy;
+ bool isSelf = false;
+ bool isPointer = false;
     };
 
     struct FnSigInfo {
-        std::string name;
-        std::vector<FnParamInfo> params;
-    };
+ std::string name;
+ std::string returnLifetime;
+ bool returnIsRef = false;
+ std::vector<FnParamInfo> params;
+ };
 
     TypeOwnershipRegistry registry_;
     OwnershipDiagnostics diag_;
@@ -73,8 +76,17 @@ private:
     std::string currentModulePrefix_;
     bool currentInLoop_ = false;
  int unsafeDepth_ = 0;
+ bool currentInAsync_ = false;
  std::unordered_map<std::string, bool> externFns_;
     std::unordered_map<std::string, uint32_t> lastUseLine_;
+ std::string currentFnReturnLifetime_;
+ std::unordered_map<std::string, std::string> currentParamLifetimes_;
+ struct ReturnedBorrow { std::string targetVar; int targetScopeDepth = 0; uint32_t borrowLine = 0; std::string fnName; };
+ std::unordered_map<std::string, ReturnedBorrow> holderBorrowedFrom_;
+    std::unordered_map<std::string, int> varPointerDepth_;
+    std::unordered_map<std::string, std::vector<std::string>> traitMethods_;
+    std::unordered_map<std::string, std::unordered_set<std::string>> traitImpls_;
+    std::unordered_map<std::string, std::vector<std::pair<size_t, std::string>>> fnParamTraitBounds_;
 };
 
 } // namespace stobx::ownership

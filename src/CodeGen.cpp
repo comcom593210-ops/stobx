@@ -4973,11 +4973,63 @@ void CodeGen::visit(IndexASTNode& node) {
     lastValueIsMutable = false;
 }
 
+void CodeGen::visit(AwaitASTNode& node) {
+    if (!requireInsertBlock(node.span, "visit(AwaitASTNode)")) return;
+    if (node.operand) {
+        node.operand->accept(*this);
+    }
+}
+
 void CodeGen::visit(TryASTNode& node) {
     if (!requireInsertBlock(node.span, "visit(TryASTNode)")) return;
     TypeInfo opTy;
     llvm::Value* opVal = generateExpression(node.operand.get(), &opTy);
     opVal = requireValue(opVal, opTy, node.span);
+    if (opTy.kind == TypeInfo::Kind::Struct && !opTy.isPointer()) {
+        StructLayoutInfo* sl = findStructLayout(opTy.name);
+        if (sl && sl->llvmStructType) {
+            auto valIt = sl->fieldIndexMap.find("value");
+            auto flagIt = sl->fieldIndexMap.find("is_ok");
+            if (flagIt == sl->fieldIndexMap.end()) flagIt = sl->fieldIndexMap.find("is_some");
+            if (flagIt != sl->fieldIndexMap.end() && valIt != sl->fieldIndexMap.end()) {
+                llvm::Value* structPtr = opVal;
+                if (!structPtr->getType()->isPointerTy()) {
+                    llvm::Value* tmp = createEntryAlloca(currentFunction, sl->llvmStructType, "try.res.tmp");
+                    if (opVal) builder->CreateStore(opVal, tmp);
+                    structPtr = tmp;
+                }
+                llvm::Value* flagPtr = builder->CreateStructGEP(sl->llvmStructType, structPtr, flagIt->second, "try.flag.ptr");
+                llvm::Value* flagVal = builder->CreateLoad(getBoolType(), flagPtr, "try.flag");
+                llvm::BasicBlock* okBB = llvm::BasicBlock::Create(context, "try.ok", currentFunction);
+                llvm::BasicBlock* errBB = llvm::BasicBlock::Create(context, "try.err", currentFunction);
+                builder->CreateCondBr(flagVal, okBB, errBB);
+
+                builder->SetInsertPoint(errBB);
+                if (currentFunction && currentFunction->getName() == "main") {
+                    emitRuntimePanicTrap("error/none propagated from '?' in main", "try.main.err");
+                } else if (currentFunctionIsVoid) {
+                    builder->CreateRetVoid();
+                } else if (currentFunctionReturnType.kind == TypeInfo::Kind::Struct && currentFunctionReturnType.name == opTy.name) {
+                    llvm::Value* errRet = builder->CreateLoad(sl->llvmStructType, structPtr, "try.err.ret");
+                    builder->CreateRet(errRet);
+                } else {
+                    emitRuntimePanicTrap("error/none propagated from '?'", "try.err");
+                }
+
+                builder->SetInsertPoint(okBB);
+                const unsigned vIdx = valIt->second;
+                TypeInfo vTy = sl->fieldTypes[vIdx];
+                llvm::Value* vPtr = builder->CreateStructGEP(sl->llvmStructType, structPtr, vIdx, "try.val.ptr");
+                llvm::Value* vVal = ensureRValue(vPtr, vTy, true, node.span);
+                lastTypeInfo = vTy;
+                lastValue = vVal;
+                lastValueIsPointer = vTy.isPointer() || vTy.isStringType();
+                lastValueIsLValue = false;
+                lastValueIsMutable = false;
+                return;
+            }
+        }
+    }
     if (!opVal || !opVal->getType()->isPointerTy()) {
         reportErrorAt("C012", "Operator '?' requires a pointer operand", node.span);
         lastTypeInfo = makeBuiltinTypeInfo("i64");
@@ -7009,6 +7061,8 @@ void CodeGen::visit(FunctionASTNode& node) {
         emitFunctionBody(node, sym, retTy, pTypes, false, nullptr);
     }
 }
+
+void CodeGen::visit(TraitDeclASTNode& node) { (void)node; }
 
 void CodeGen::visit(ImplBlockASTNode& node) {
     registerImplMethods(node, true);

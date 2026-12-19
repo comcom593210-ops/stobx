@@ -260,6 +260,7 @@ public:
     void visit(FieldAccessASTNode& node) override;
     void visit(IndexASTNode& node) override;
     void visit(TryASTNode& node) override;
+ void visit(AwaitASTNode& node) override;
     void visit(FunctionCallASTNode& node) override;
     void visit(UnaryASTNode& node) override;
     void visit(CastASTNode& node) override;
@@ -289,7 +290,8 @@ public:
     void visit(ContinueASTNode& node) override;
     void visit(ParameterASTNode& node) override;
     void visit(FunctionASTNode& node) override;
-    void visit(ImplBlockASTNode& node) override;
+    void visit(TraitDeclASTNode& node) override;
+ void visit(ImplBlockASTNode& node) override;
     void visit(VariableDeclarationASTNode& node) override;
     void visit(ReturnASTNode& node) override;
 

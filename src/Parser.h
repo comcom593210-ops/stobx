@@ -87,6 +87,7 @@ struct TypeSpec {
     std::vector<TypeSpec> fnParams;
     std::unique_ptr<TypeSpec> fnReturn;
     bool isFunctionType = false;
+ std::string lifetime;
 
     TypeSpec() = default;
     explicit TypeSpec(std::string n) : name(std::move(n)) {}
@@ -101,7 +102,8 @@ struct TypeSpec {
           genericArgs(other.genericArgs),
           fnParams(other.fnParams),
           fnReturn(other.fnReturn ? std::make_unique<TypeSpec>(*other.fnReturn) : nullptr),
-          isFunctionType(other.isFunctionType) {}
+          isFunctionType(other.isFunctionType),
+ lifetime(other.lifetime) {}
 
     TypeSpec& operator=(const TypeSpec& other) {
         if (this != &other) {
@@ -115,6 +117,7 @@ struct TypeSpec {
             fnParams = other.fnParams;
             fnReturn = other.fnReturn ? std::make_unique<TypeSpec>(*other.fnReturn) : nullptr;
             isFunctionType = other.isFunctionType;
+ lifetime = other.lifetime;
         }
         return *this;
     }
@@ -162,6 +165,8 @@ enum class NodeKind {
     For,
     Loop,
     UnsafeBlock,
+ TraitDecl,
+ Await,
     Break,
     Continue,
     Parameter,
@@ -324,6 +329,17 @@ public:
           index(std::move(index)) {}
 
     NodeKind kind() const noexcept override { return NodeKind::Index; }
+    void accept(ASTVisitor& visitor) override;
+};
+
+class AwaitASTNode : public ASTNode {
+public:
+    std::unique_ptr<ASTNode> operand;
+
+    explicit AwaitASTNode(std::unique_ptr<ASTNode> operand)
+        : operand(std::move(operand)) {}
+
+    NodeKind kind() const noexcept override { return NodeKind::Await; }
     void accept(ASTVisitor& visitor) override;
 };
 
@@ -780,6 +796,8 @@ public:
     bool isExtern = false;
     bool isMethod = false;
     bool isUnsafe = false;
+ bool isAsync = false;
+ std::vector<std::pair<std::string, std::string>> traitBounds;
 
     std::vector<std::unique_ptr<ParameterASTNode>> parameters;
     std::vector<std::unique_ptr<ASTNode>> statements;
@@ -806,9 +824,29 @@ public:
     void accept(ASTVisitor& visitor) override;
 };
 
+class TraitDeclASTNode : public ASTNode {
+public:
+    std::string name;
+    std::vector<std::string> genericParams;
+    std::vector<std::unique_ptr<FunctionASTNode>> methods;
+
+    TraitDeclASTNode(
+        std::string name,
+        std::vector<std::string> genericParams,
+        std::vector<std::unique_ptr<FunctionASTNode>> methods
+    )
+        : name(std::move(name)),
+          genericParams(std::move(genericParams)),
+          methods(std::move(methods)) {}
+
+    NodeKind kind() const noexcept override { return NodeKind::TraitDecl; }
+    void accept(ASTVisitor& visitor) override;
+};
+
 class ImplBlockASTNode : public ASTNode {
 public:
     std::string targetType;
+    std::string traitName;
     std::vector<std::string> genericParams;
     std::vector<std::unique_ptr<FunctionASTNode>> methods;
 
@@ -882,6 +920,7 @@ public:
     virtual void visit(FieldAccessASTNode& node) = 0;
     virtual void visit(IndexASTNode& node) = 0;
     virtual void visit(TryASTNode& node) = 0;
+ virtual void visit(AwaitASTNode& node) = 0;
     virtual void visit(FunctionCallASTNode& node) = 0;
     virtual void visit(UnaryASTNode& node) = 0;
     virtual void visit(CastASTNode& node) = 0;
@@ -911,7 +950,8 @@ public:
     virtual void visit(ContinueASTNode& node) = 0;
     virtual void visit(ParameterASTNode& node) = 0;
     virtual void visit(FunctionASTNode& node) = 0;
-    virtual void visit(ImplBlockASTNode& node) = 0;
+    virtual void visit(TraitDeclASTNode& node) = 0;
+ virtual void visit(ImplBlockASTNode& node) = 0;
     virtual void visit(VariableDeclarationASTNode& node) = 0;
     virtual void visit(ReturnASTNode& node) = 0;
 };
@@ -932,6 +972,7 @@ public:
     void visit(FieldAccessASTNode& node) override;
     void visit(IndexASTNode& node) override;
     void visit(TryASTNode& node) override;
+ void visit(AwaitASTNode& node) override;
     void visit(FunctionCallASTNode& node) override;
     void visit(UnaryASTNode& node) override;
     void visit(CastASTNode& node) override;
@@ -961,7 +1002,8 @@ public:
     void visit(ContinueASTNode& node) override;
     void visit(ParameterASTNode& node) override;
     void visit(FunctionASTNode& node) override;
-    void visit(ImplBlockASTNode& node) override;
+    void visit(TraitDeclASTNode& node) override;
+ void visit(ImplBlockASTNode& node) override;
     void visit(VariableDeclarationASTNode& node) override;
     void visit(ReturnASTNode& node) override;
 
@@ -1150,7 +1192,11 @@ private:
     std::unique_ptr<ASTNode> parseStructDecl();
     std::unique_ptr<ASTNode> parseUnionDecl();
     std::unique_ptr<ASTNode> parseEnumDecl();
-    std::unique_ptr<ASTNode> parseImplBlock();
+    std::unique_ptr<ASTNode> parseTraitDecl();
+ std::unique_ptr<ASTNode> parseImplBlock();
+ std::vector<std::pair<std::string, std::string>> lastTraitBounds;
+    std::vector<std::unique_ptr<ASTNode>> hoistedClosures_;
+    uint32_t closureCounter_ = 0;
     std::unique_ptr<ASTNode> parseExternFunction();
     std::unique_ptr<ASTNode> parseMatchStatement();
     

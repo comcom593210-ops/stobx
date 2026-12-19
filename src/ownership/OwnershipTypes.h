@@ -98,6 +98,20 @@ public:
                    bool isList = false,
                    const std::string& elementTypeName = "") const;
 
+    bool isSend(const std::string& typeName,
+                int pointerDepth = 0,
+                bool isArray = false,
+                bool isList = false,
+                const std::string& elementTypeName = "",
+                std::string* outReason = nullptr) const;
+
+    bool isSync(const std::string& typeName,
+                int pointerDepth = 0,
+                bool isArray = false,
+                bool isList = false,
+                const std::string& elementTypeName = "",
+                std::string* outReason = nullptr) const;
+
     static bool isBuiltinCopyName(const std::string& name);
     static bool isListTypeName(const std::string& name);
 
@@ -108,6 +122,15 @@ private:
                                 bool isList,
                                 const std::string& elementTypeName,
                                 std::unordered_set<std::string>& visiting) const;
+
+    bool checkThreadTraitImpl(const std::string& typeName,
+                              int pointerDepth,
+                              bool isArray,
+                              bool isList,
+                              const std::string& elementTypeName,
+                              bool checkSync,
+                              std::unordered_set<std::string>& visiting,
+                              std::string* outReason) const;
 
     std::unordered_map<std::string, TypeAliasRecord> aliases_;
     std::unordered_set<std::string> enums_;

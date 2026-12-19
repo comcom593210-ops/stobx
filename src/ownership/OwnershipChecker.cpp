@@ -13,7 +13,13 @@ bool OwnershipChecker::analyze(ProgramASTNode* root,
     currentModulePrefix_.clear();
     currentInLoop_ = false;
  unsafeDepth_ = 0;
+ currentInAsync_ = false;
  externFns_.clear();
+ holderBorrowedFrom_.clear();
+    varPointerDepth_.clear();
+ traitMethods_.clear();
+ traitImpls_.clear();
+ fnParamTraitBounds_.clear();
 
     if (!root) return true;
 
@@ -56,9 +62,39 @@ void OwnershipChecker::collectDeclarations(ProgramASTNode* root) {
     for (const auto& stmtPtr : root->statements) {
         if (!stmtPtr) continue;
         collectTypeDecl(stmtPtr.get());
+        if (auto* tr = dynamic_cast<TraitDeclASTNode*>(stmtPtr.get())) {
+            std::vector<std::string> req;
+            for (const auto& m : tr->methods) if (m) req.push_back(m->name);
+            traitMethods_[tr->name] = std::move(req);
+        }
         if (auto* fn = dynamic_cast<FunctionASTNode*>(stmtPtr.get())) {
             collectFunctionSig(fn);
+            for (const auto& b : fn->traitBounds) {
+                for (size_t pi = 0; pi < fn->parameters.size(); ++pi) {
+                    if (fn->parameters[pi] && fn->parameters[pi]->typeSpec.name == b.first) {
+                        fnParamTraitBounds_[fn->name].emplace_back(pi, b.second);
+                    }
+                }
+            }
         } else if (auto* impl = dynamic_cast<ImplBlockASTNode*>(stmtPtr.get())) {
+            if (!impl->traitName.empty()) {
+                auto tIt = traitMethods_.find(impl->traitName);
+                if (tIt == traitMethods_.end()) {
+                    diag_.emitUnknownTrait(impl->traitName, impl->span.start.line, impl->span.start.column,
+                                           static_cast<uint32_t>(impl->traitName.size()));
+                } else {
+                    std::unordered_set<std::string> provided;
+                    for (const auto& m : impl->methods) if (m) provided.insert(m->name);
+                    for (const auto& reqM : tIt->second) {
+                        if (provided.count(reqM) == 0) {
+                            diag_.emitMissingTraitMethod(impl->traitName, impl->targetType, reqM,
+                                                         impl->span.start.line, impl->span.start.column,
+                                                         static_cast<uint32_t>(impl->traitName.size()));
+                        }
+                    }
+                    traitImpls_[impl->traitName].insert(impl->targetType);
+                }
+            }
             for (const auto& m : impl->methods) {
                 if (m) collectFunctionSig(m.get());
             }
@@ -125,11 +161,14 @@ void OwnershipChecker::collectFunctionSig(FunctionASTNode* fn) {
         FnParamInfo pi;
         pi.name = p->name;
         pi.typeName = formatTypeSpecName(p->typeSpec);
+ pi.lifetime = p->typeSpec.lifetime;
         pi.isSelf = p->isSelf;
         pi.isPointer = (p->typeSpec.pointerDepth > 0);
         pi.trait = classifyTypeSpec(p->typeSpec);
         sig.params.push_back(std::move(pi));
     }
+    sig.returnIsRef = (fn->returnTypeSpec.pointerDepth > 0);
+    sig.returnLifetime = fn->returnTypeSpec.lifetime;
     if (fn->isExtern) externFns_[fn->name] = true;
  fnSigs_[fn->name] = std::move(sig);
 }
@@ -151,6 +190,10 @@ bool OwnershipChecker::extractPlace(ASTNode* node, Place& outPlace) const {
 
 std::string OwnershipChecker::inferTypeName(ASTNode* expr) const {
     if (!expr) return "";
+        if (auto* sl = dynamic_cast<StructLiteralASTNode*>(expr)) {
+        return sl->typeName;
+    }
+
     if (auto* v = dynamic_cast<VariableASTNode*>(expr)) {
         if (const TrackedBinding* b = tracker_.lookup(v->name)) {
             return b->typeName;
@@ -167,6 +210,18 @@ std::string OwnershipChecker::inferTypeName(ASTNode* expr) const {
 }
 
 void OwnershipChecker::validatePlaceRead(const Place& place, const Span& span) {
+    if (place.isWholeVar()) {
+        auto hIt = holderBorrowedFrom_.find(place.root);
+        if (hIt != holderBorrowedFrom_.end()) {
+            const ReturnedBorrow& rb = hIt->second;
+            if (!tracker_.lookup(rb.targetVar)) {
+                diag_.emitLifetimeTooShort(rb.targetVar, place.root, rb.fnName,
+                                           rb.borrowLine, span.start.line, span.start.column,
+                                           static_cast<uint32_t>(place.root.empty() ? 1 : place.root.size()));
+                return;
+            }
+        }
+    }
     const TrackedBinding* b = tracker_.lookup(place.root);
     if (!b) return;
 
@@ -299,6 +354,11 @@ void OwnershipChecker::collectLastUses(ASTNode* node) {
         collectLastUses(idx->index.get());
         return;
     }
+    if (auto* aw = dynamic_cast<AwaitASTNode*>(node)) {
+ collectLastUses(aw->operand.get());
+ return;
+ }
+
     if (auto* un = dynamic_cast<UnaryASTNode*>(node)) {
         collectLastUses(un->operand.get());
         return;
@@ -366,9 +426,30 @@ void OwnershipChecker::checkFunction(FunctionASTNode* fn) {
         const OwnershipTrait tr = classifyTypeSpec(p->typeSpec);
         tracker_.declare(p->name, tName, tr, true, p->isMutable, false);
     }
-    if (fn->isUnsafe) ++unsafeDepth_;
+    currentFnReturnLifetime_ = fn->returnTypeSpec.lifetime;
+    currentParamLifetimes_.clear();
+    holderBorrowedFrom_.clear();
+    int refParamCount = 0;
+    for (const auto& p : fn->parameters) {
+        if (!p) continue;
+        if (p->typeSpec.pointerDepth > 0) {
+            ++refParamCount;
+            if (!p->typeSpec.lifetime.empty()) {
+                currentParamLifetimes_[p->name] = p->typeSpec.lifetime;
+            }
+        }
+    }
+    if (!fn->isExtern && fn->returnTypeSpec.pointerDepth > 0 &&
+        fn->returnTypeSpec.lifetime.empty() && refParamCount >= 2) {
+        diag_.emitMissingLifetime(fn->name, fn->span.start.line, fn->span.start.column,
+                                  static_cast<uint32_t>(fn->name.empty() ? 1 : fn->name.size()));
+    }
+    const bool prevAsync = currentInAsync_;
+ currentInAsync_ = fn->isAsync;
+ if (fn->isUnsafe) ++unsafeDepth_;
  checkBlock(fn->statements, false);
  if (fn->isUnsafe) --unsafeDepth_;
+ currentInAsync_ = prevAsync;
     borrowChecker_.popScope();
     tracker_.popScope();
 }
@@ -399,6 +480,7 @@ void OwnershipChecker::checkStatement(ASTNode* node) {
             if (auto* un = dynamic_cast<UnaryASTNode*>(decl->value.get())) {
                 if (un->op == "&" || un->op == "&mut") {
                     checkBorrowExpr(un, decl->name);
+                    varPointerDepth_[decl->name] = 1;
                     tracker_.declare(decl->name, typeName, OwnershipTrait::Copy, true, decl->isMutable, decl->isConst);
                     return;
                 }
@@ -409,9 +491,42 @@ void OwnershipChecker::checkStatement(ASTNode* node) {
                     trait = registry_.classifyType(typeName, 0, false, TypeOwnershipRegistry::isListTypeName(typeName), "");
                 }
             }
+            if (auto* callVal = dynamic_cast<FunctionCallASTNode*>(decl->value.get())) {
+                auto sIt = fnSigs_.find(callVal->name);
+                if (sIt != fnSigs_.end() && sIt->second.returnIsRef && !sIt->second.returnLifetime.empty()) {
+                    const std::string& rLt = sIt->second.returnLifetime;
+                    int deepestScope = -1;
+                    std::string shortestVar;
+                    for (size_t ai = 0; ai < callVal->arguments.size() && ai < sIt->second.params.size(); ++ai) {
+                        if (sIt->second.params[ai].lifetime == rLt) {
+                            if (auto* unA = dynamic_cast<UnaryASTNode*>(callVal->arguments[ai].get())) {
+                                Place ap;
+                                if (extractPlace(unA->operand.get(), ap)) {
+                                    if (const TrackedBinding* ab = tracker_.lookup(ap.root)) {
+                                        if (ab->scopeDepth > deepestScope) {
+                                            deepestScope = ab->scopeDepth;
+                                            shortestVar = ap.root;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!shortestVar.empty()) {
+                        holderBorrowedFrom_[decl->name] = ReturnedBorrow{shortestVar, deepestScope, decl->span.start.line, callVal->name};
+                    }
+                }
+            }
             checkExprConsume(decl->value.get(), "moved into '" + decl->name + "'");
         }
 
+        int declPtrDepth = static_cast<int>(decl->typeSpec.pointerDepth);
+        if (declPtrDepth == 0 && decl->value) {
+            if (auto* uv = dynamic_cast<UnaryASTNode*>(decl->value.get())) {
+                if (uv->op == "&" || uv->op == "&mut") declPtrDepth = 1;
+            }
+        }
+        varPointerDepth_[decl->name] = declPtrDepth;
         tracker_.declare(decl->name, typeName, trait, decl->value != nullptr, decl->isMutable, decl->isConst, decl->isStatic);
         return;
     }
@@ -452,6 +567,32 @@ void OwnershipChecker::checkStatement(ASTNode* node) {
                 }
             }
             const std::string targetName = assign->name.empty() ? "target" : assign->name;
+            if (auto* callVal = dynamic_cast<FunctionCallASTNode*>(assign->value.get())) {
+                auto sIt = fnSigs_.find(callVal->name);
+                if (sIt != fnSigs_.end() && sIt->second.returnIsRef && !sIt->second.returnLifetime.empty()) {
+                    const std::string& rLt = sIt->second.returnLifetime;
+                    int deepestScope = -1;
+                    std::string shortestVar;
+                    for (size_t ai = 0; ai < callVal->arguments.size() && ai < sIt->second.params.size(); ++ai) {
+                        if (sIt->second.params[ai].lifetime == rLt) {
+                            if (auto* unA = dynamic_cast<UnaryASTNode*>(callVal->arguments[ai].get())) {
+                                Place ap;
+                                if (extractPlace(unA->operand.get(), ap)) {
+                                    if (const TrackedBinding* ab = tracker_.lookup(ap.root)) {
+                                        if (ab->scopeDepth > deepestScope) {
+                                            deepestScope = ab->scopeDepth;
+                                            shortestVar = ap.root;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!shortestVar.empty() && hasTargetPlace && targetPlace.isWholeVar()) {
+                        holderBorrowedFrom_[targetPlace.root] = ReturnedBorrow{shortestVar, deepestScope, assign->span.start.line, callVal->name};
+                    }
+                }
+            }
             checkExprConsume(assign->value.get(), "moved into '" + targetName + "'");
         }
 
@@ -491,6 +632,16 @@ void OwnershipChecker::checkStatement(ASTNode* node) {
             }
             // Phase 2: reject returning a pointer variable holding &local!
             if (auto* v = dynamic_cast<VariableASTNode*>(ret->value.get())) {
+                if (!currentFnReturnLifetime_.empty()) {
+                    auto pIt = currentParamLifetimes_.find(v->name);
+                    if (pIt != currentParamLifetimes_.end() && pIt->second != currentFnReturnLifetime_) {
+                        diag_.emitLifetimeReturnMismatch(
+                            v->name, pIt->second, currentFnReturnLifetime_,
+                            ret->span.start.line, ret->span.start.column,
+                            static_cast<uint32_t>(v->name.empty() ? 1 : v->name.size())
+                        );
+                    }
+                }
                 borrowChecker_.checkReturnHolder(
                     v->name, ret->span.start.line, ret->span.start.column,
                     static_cast<uint32_t>(v->name.empty() ? 1 : v->name.size()), diag_
@@ -586,7 +737,25 @@ void OwnershipChecker::checkStatement(ASTNode* node) {
 void OwnershipChecker::checkExprRead(ASTNode* node) {
     if (!node) return;
 
-    if (auto* v = dynamic_cast<VariableASTNode*>(node)) {
+    
+ if (auto* aw = dynamic_cast<AwaitASTNode*>(node)) {
+        if (!currentInAsync_) {
+            diag_.emitAwaitOutsideAsync(aw->span.start.line, aw->span.start.column, 5);
+        } else {
+            expireNLL(aw->span);
+            for (const auto& loan : borrowChecker_.activeLoans()) {
+                if (!loan.holderVar.empty()) {
+                    diag_.emitNonSendAcrossAwait(
+                        loan.holderVar, loan.place.toString(),
+                        loan.line, aw->span.start.line, aw->span.start.column, 5
+                    );
+                }
+            }
+        }
+        checkExprRead(aw->operand.get());
+        return;
+    }
+if (auto* v = dynamic_cast<VariableASTNode*>(node)) {
         Place p;
         p.root = v->name;
         validatePlaceRead(p, v->span);
@@ -660,6 +829,79 @@ void OwnershipChecker::checkExprRead(ASTNode* node) {
                 }
             }
         }
+        bool isSpawnCall = (callName == "spawn");
+        if (!isSpawnCall && call->callee) {
+            if (auto* sc = dynamic_cast<ScopeResolutionASTNode*>(call->callee.get())) {
+                if (!sc->path.empty() && sc->path.back() == "spawn") {
+                    isSpawnCall = true;
+                }
+            }
+        }
+        auto tbIt = fnParamTraitBounds_.find(callName);
+        if (tbIt != fnParamTraitBounds_.end()) {
+            for (const auto& req : tbIt->second) {
+                if (req.first >= call->arguments.size()) continue;
+                const ASTNode* argN = call->arguments[req.first].get();
+                std::string argTy = inferTypeName(const_cast<ASTNode*>(argN));
+                if (argTy.empty()) {
+                    if (dynamic_cast<const NumberASTNode*>(argN)) argTy = "i32";
+                    else if (dynamic_cast<const StringASTNode*>(argN)) argTy = "string";
+                    else if (dynamic_cast<const BoolLiteralASTNode*>(argN)) argTy = "bool";
+                }
+                if (!argTy.empty()) {
+                    auto imIt = traitImpls_.find(req.second);
+                    if (imIt == traitImpls_.end() || imIt->second.count(argTy) == 0) {
+                        diag_.emitTraitBoundNotSatisfied(
+                            callName, argTy, req.second,
+                            argN->span.start.line, argN->span.start.column,
+                            static_cast<uint32_t>(argTy.size())
+                        );
+                    }
+                }
+            }
+        }
+        if (isSpawnCall && unsafeDepth_ == 0) {
+            for (const auto& arg : call->arguments) {
+                if (!arg) continue;
+                // Passing a borrow (&x or &mut x) across thread boundary requires Sync!
+                if (auto* unArg = dynamic_cast<UnaryASTNode*>(arg.get())) {
+                    if (unArg->op == "&" || unArg->op == "&mut") {
+                        Place bp;
+                        if (extractPlace(unArg->operand.get(), bp)) {
+                            const TrackedBinding* bb = tracker_.lookup(bp.root);
+                            const std::string tName = bb ? bb->typeName : "unknown";
+                            diag_.emitNotSync(
+                                unArg->op + " " + bp.toString(),
+                                unArg->op + tName,
+                                "sharing a reference to local variable '" + bp.root + "' across threads is unsafe (requires Sync)",
+                                unArg->span.start.line, unArg->span.start.column,
+                                static_cast<uint32_t>(bp.root.empty() ? 1 : bp.root.size())
+                            );
+                        }
+                        continue;
+                    }
+                }
+                // Passing a value across thread boundary requires Send!
+                Place vp;
+                if (extractPlace(arg.get(), vp)) {
+                    const TrackedBinding* vb = tracker_.lookup(vp.root);
+                    if (vb) {
+                        const int pd = varPointerDepth_.count(vp.root) ? varPointerDepth_.at(vp.root) : 0;
+                        std::string reason;
+                        if (!registry_.isSend(vb->typeName, pd, false, TypeOwnershipRegistry::isListTypeName(vb->typeName), "", &reason)) {
+                            const std::string dispTy = (pd > 0 ? "*" : "") + vb->typeName;
+                            diag_.emitNotSend(
+                                vp.toString(),
+                                dispTy,
+                                reason,
+                                arg->span.start.line, arg->span.start.column,
+                                static_cast<uint32_t>(vp.root.empty() ? 1 : vp.root.size())
+                            );
+                        }
+                    }
+                }
+            }
+        }
         if (unsafeDepth_ == 0 && !callName.empty() && externFns_.count(callName) != 0) {
  diag_.emitUnsafeExternCall(callName, call->span.start.line, call->span.start.column, static_cast<uint32_t>(callName.size()));
  }
@@ -678,6 +920,10 @@ void OwnershipChecker::checkExprRead(ASTNode* node) {
 
 void OwnershipChecker::checkExprConsume(ASTNode* node, const std::string& reason) {
     if (!node) return;
+    if (auto* aw = dynamic_cast<AwaitASTNode*>(node)) {
+        checkExprRead(aw);
+        return;
+    }
 
     Place place;
     if (extractPlace(node, place)) {

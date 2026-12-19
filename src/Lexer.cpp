@@ -589,7 +589,31 @@ Token Lexer::scanChar() {
     const uint32_t startLine = line;
     const uint32_t startColumn = column;
 
-    advance(); // consume opening '\''
+    // Distinguish lifetime token ('a, 'static) from char literal ('a', 'S', '
+ // check lifetime
+    if (cursor + 1 < source.size()) {
+        const unsigned char next = static_cast<unsigned char>(source[cursor + 1]);
+        if ((next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') || next == '_') {
+            size_t end = cursor + 2;
+            while (end < source.size()) {
+                const unsigned char ch = static_cast<unsigned char>(source[end]);
+                if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                    (ch >= '0' && ch <= '9') || ch == '_') {
+                    ++end;
+                } else {
+                    break;
+                }
+            }
+            if (end >= source.size() || source[end] != '\'') {
+                cursor = end;
+                const uint32_t length = static_cast<uint32_t>(cursor) - startOffset;
+                column += length;
+                return makeToken(TokenType::LIFETIME, startOffset, length, startLine, startColumn);
+            }
+        }
+    }
+
+    advance(); // consume opening '\'
 
     if (isAtEnd() || peek() == '\n' || peek() == '\r') {
         const uint32_t length = static_cast<uint32_t>(cursor) - startOffset;
@@ -784,7 +808,8 @@ Token Lexer::scanInvalidUtf8Sequence(
 }
 
 TokenType Lexer::resolveKeyword(std::string_view lexeme) noexcept {
-    switch (lexeme.size()) {
+    if (lexeme == "comptime") return TokenType::COMPTIME;
+ switch (lexeme.size()) {
         case 2:
             if (lexeme == "do") return TokenType::DO;
             if (lexeme == "fn") return TokenType::FN;
@@ -828,6 +853,10 @@ TokenType Lexer::resolveKeyword(std::string_view lexeme) noexcept {
             if (lexeme == "union") return TokenType::UNION;
             if (lexeme == "match") return TokenType::MATCH;
             if (lexeme == "while") return TokenType::WHILE;
+ if (lexeme == "trait") return TokenType::TRAIT;
+ if (lexeme == "async") return TokenType::ASYNC;
+ if (lexeme == "await") return TokenType::AWAIT;
+ if (lexeme == "macro") return TokenType::MACRO;
             if (lexeme == "break") return TokenType::BREAK;
             if (lexeme == "false") return TokenType::FALSE;
             if (lexeme == "usize") return TokenType::USIZE;
@@ -979,19 +1008,8 @@ case '%':
                 if (match('=')) {
                     emit(TokenType::NOT_EQUAL, 2u);
                 } else {
-                    reportError(
-                        "unexpected character '!'",
-                        startOffset,
-                        startLine,
-                        startColumn,
-                        LexSeverity::Error,
-                        1u,
-                        "replace '!' with 'not' or '!='",
-                        "!",
-                        "not"
-                    );
-                    emit(TokenType::INVALID_CHAR, 1u);
-                }
+ emit(TokenType::BANG, 1u);
+ }
                 break;
             case '~':
                 emit(TokenType::TILDE, 1u);
@@ -1111,6 +1129,11 @@ const char* tokenTypeName(TokenType type) noexcept {
         case TokenType::UNION: return "UNION";
         case TokenType::ENUM: return "ENUM";
         case TokenType::IMPL: return "IMPL";
+ case TokenType::TRAIT: return "TRAIT";
+ case TokenType::ASYNC: return "ASYNC";
+ case TokenType::AWAIT: return "AWAIT";
+ case TokenType::MACRO: return "MACRO";
+ case TokenType::COMPTIME: return "COMPTIME";
         case TokenType::SELF: return "SELF";
         case TokenType::MODULE: return "MODULE";
         case TokenType::IMPORT: return "IMPORT";
@@ -1154,6 +1177,7 @@ const char* tokenTypeName(TokenType type) noexcept {
         case TokenType::HEX_LITERAL: return "HEX_LITERAL";
         case TokenType::BINARY_LITERAL: return "BINARY_LITERAL";
         case TokenType::CHAR_LITERAL: return "CHAR_LITERAL";
+ case TokenType::LIFETIME: return "LIFETIME";
         case TokenType::STRING_LITERAL: return "STRING_LITERAL";
         case TokenType::PLUS: return "PLUS";
         case TokenType::MINUS: return "MINUS";

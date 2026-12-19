@@ -76,6 +76,25 @@ public:
                                 const std::string& fnName,
                                 uint32_t line, uint32_t col, uint32_t len);
 
+    void emitMissingLifetime(const std::string& fnName, uint32_t line, uint32_t col, uint32_t len);
+    void emitLifetimeTooShort(const std::string& argName, const std::string& holderName, const std::string& fnName, uint32_t declLine, uint32_t useLine, uint32_t col, uint32_t len);
+    void emitLifetimeReturnMismatch(const std::string& varName, const std::string& actualLt, const std::string& expectedLt, uint32_t line, uint32_t col, uint32_t len);
+
+    void emitMissingTraitMethod(const std::string& traitName, const std::string& typeName,
+                                const std::string& methodName, uint32_t line, uint32_t col, uint32_t len);
+    void emitTraitBoundNotSatisfied(const std::string& fnName, const std::string& typeName,
+                                    const std::string& traitName, uint32_t line, uint32_t col, uint32_t len);
+    void emitUnknownTrait(const std::string& traitName, uint32_t line, uint32_t col, uint32_t len);
+
+    void emitAwaitOutsideAsync(uint32_t line, uint32_t col, uint32_t len);
+    void emitNonSendAcrossAwait(const std::string& holderVar, const std::string& targetVar,
+                                uint32_t borrowLine, uint32_t awaitLine, uint32_t col, uint32_t len);
+
+    void emitNotSend(const std::string& exprName, const std::string& typeName,
+                     const std::string& reason, uint32_t line, uint32_t col, uint32_t len);
+    void emitNotSync(const std::string& exprName, const std::string& typeName,
+                     const std::string& reason, uint32_t line, uint32_t col, uint32_t len);
+
     void emitUnsafeExternCall(const std::string& fnName, uint32_t line, uint32_t col, uint32_t len);
 
  void emitBorrowOfMoved(const Place& place,

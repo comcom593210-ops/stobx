@@ -93,8 +93,10 @@ bool isStatementBoundaryToken(TokenType t) noexcept {
         case TokenType::STRUCT:
         case TokenType::UNION:
         case TokenType::ENUM:
-        case TokenType::IMPL:
+        case TokenType::TRAIT:
+ case TokenType::IMPL:
         case TokenType::EXTERN:
+ case TokenType::ASYNC:
  case TokenType::UNSAFE:
  case TokenType::MODULE:
         case TokenType::IMPORT:
@@ -147,6 +149,7 @@ void ScopeResolutionASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this);
 void FieldAccessASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void IndexASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void TryASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
+void AwaitASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void FunctionCallASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void UnaryASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void CastASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
@@ -176,6 +179,7 @@ void BreakASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void ContinueASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void ParameterASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void FunctionASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
+void TraitDeclASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void ImplBlockASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void VariableDeclarationASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
 void ReturnASTNode::accept(ASTVisitor& visitor) { visitor.visit(*this); }
@@ -252,6 +256,14 @@ void SpanValidatorVisitor::visit(IndexASTNode& node) {
     if (node.index) {
         checkChild(node, node.index.get(), "Index.index");
         node.index->accept(*this);
+    }
+}
+
+void SpanValidatorVisitor::visit(AwaitASTNode& node) {
+    checkNode(node, "AwaitASTNode");
+    if (node.operand) {
+        checkChild(node, node.operand.get(), "Await.operand");
+        node.operand->accept(*this);
     }
 }
 
@@ -461,6 +473,11 @@ void SpanValidatorVisitor::visit(FunctionASTNode& node) {
             stmt->accept(*this);
         }
     }
+}
+
+void SpanValidatorVisitor::visit(TraitDeclASTNode& node) {
+ checkNode(node, "TraitDeclASTNode");
+ for (auto& m : node.methods) if (m) m->accept(*this);
 }
 
 void SpanValidatorVisitor::visit(ImplBlockASTNode& node) {
@@ -884,8 +901,10 @@ void Parser::synchronize() noexcept {
             t == TokenType::STRUCT ||
             t == TokenType::UNION ||
             t == TokenType::ENUM ||
-            t == TokenType::IMPL ||
+            t == TokenType::TRAIT ||
+ t == TokenType::IMPL ||
             t == TokenType::EXTERN ||
+ t == TokenType::ASYNC ||
  t == TokenType::UNSAFE ||
             t == TokenType::MODULE ||
             t == TokenType::IMPORT ||
@@ -928,7 +947,8 @@ void Parser::recoverToStatementEnd() noexcept {
 }
 
 std::vector<std::string> Parser::parseGenericParams() {
-    std::vector<std::string> params;
+ lastTraitBounds.clear();
+ std::vector<std::string> params;
     if (!match(TokenType::LESS)) {
         return params;
     }
@@ -936,9 +956,23 @@ std::vector<std::string> Parser::parseGenericParams() {
     while (peek().type != TokenType::GREATER &&
            peek().type != TokenType::SHIFT_RIGHT &&
            peek().type != TokenType::END_OF_FILE) {
+        if (peek().type == TokenType::LIFETIME) {
+            advance();
+            if (!match(TokenType::COMMA)) {
+                break;
+            }
+            continue;
+        }
         const Token paramTok = consume(TokenType::IDENTIFIER, "Expected generic type parameter name");
         if (paramTok.length > 0) {
-            params.emplace_back(lexeme(paramTok));
+            const std::string pName(lexeme(paramTok));
+            params.push_back(pName);
+            if (match(TokenType::COLON)) {
+                const Token boundTok = consume(TokenType::IDENTIFIER, "Expected trait name after ':'");
+                if (boundTok.length > 0) {
+                    lastTraitBounds.emplace_back(pName, std::string(lexeme(boundTok)));
+                }
+            }
         }
         if (!match(TokenType::COMMA)) {
             break;
@@ -995,6 +1029,15 @@ TypeSpec Parser::parseTypeSpec() {
         spec.isMutable = true;
     }
 
+    if (match(TokenType::AMPERSAND)) {
+        spec.pointerDepth = 1;
+        if (peek().type == TokenType::LIFETIME) {
+            spec.lifetime = std::string(lexeme(advance()));
+        }
+        if (match(TokenType::MUT)) {
+            spec.isMutable = true;
+        }
+    }
     while (match(TokenType::MULTIPLY)) {
         ++spec.pointerDepth;
     }
@@ -1289,6 +1332,54 @@ std::unique_ptr<PatternASTNode> Parser::parsePattern() {
 }
 
 std::unique_ptr<ASTNode> Parser::parsePrimary() {
+    if (peek().type == TokenType::PIPE || peek().type == TokenType::OR) {
+        const Token startTok = advance();
+        std::vector<std::unique_ptr<ParameterASTNode>> params;
+        if (startTok.type == TokenType::PIPE) {
+            while (peek().type != TokenType::PIPE && peek().type != TokenType::END_OF_FILE) {
+                const Token pTok = consume(TokenType::IDENTIFIER, "expected parameter name in closure");
+                TypeSpec pType("i32");
+                if (match(TokenType::COLON)) {
+                    pType = parseTypeSpec();
+                }
+                if (pTok.length > 0) {
+                    auto paramNode = std::make_unique<ParameterASTNode>(std::string(lexeme(pTok)), std::move(pType), false, false);
+                    paramNode->span = tokenSpan(pTok);
+                    params.push_back(std::move(paramNode));
+                }
+                if (!match(TokenType::COMMA)) break;
+            }
+            consume(TokenType::PIPE, "expected '|' to close closure parameters");
+        }
+        TypeSpec retType("i32");
+        if (match(TokenType::ARROW)) {
+            retType = parseTypeSpec();
+        }
+        std::vector<std::unique_ptr<ASTNode>> body;
+        if (match(TokenType::LBRACE)) {
+            while (cursor < tokens.size() && peek().type != TokenType::RBRACE) {
+                auto s = parseStatement();
+                if (s) body.push_back(std::move(s));
+            }
+            consume(TokenType::RBRACE, "expected '}' to close closure body");
+        } else {
+            auto expr = parseExpression();
+            if (expr) {
+                const Span es = expr->span;
+                auto retNode = std::make_unique<ReturnASTNode>(std::move(expr));
+                retNode->span = es;
+                body.push_back(std::move(retNode));
+            }
+        }
+        const std::string cName = "__closure_" + std::to_string(closureCounter_++);
+        auto fnNode = std::make_unique<FunctionASTNode>(cName, std::move(retType), std::move(params), std::move(body));
+        fnNode->span = Span::merge(tokenSpan(startTok), tokenSpan(previousToken()));
+        hoistedClosures_.push_back(std::move(fnNode));
+        auto refNode = std::make_unique<VariableASTNode>(cName);
+        refNode->span = tokenSpan(startTok);
+        return refNode;
+    }
+
     if (match(TokenType::LPAREN)) {
         const Token lparen = previousToken();
         auto node = parseExpression();
@@ -1555,6 +1646,16 @@ std::unique_ptr<ASTNode> Parser::parseUnary() {
         return node;
     }
 
+    if (match(TokenType::AWAIT)) {
+        const Token awTok = previousToken();
+        auto operand = parseUnary();
+        if (!operand) return nullptr;
+        const Span opSpan = operand->span;
+        auto node = std::make_unique<AwaitASTNode>(std::move(operand));
+        node->span = Span::merge(tokenSpan(awTok), opSpan);
+        return node;
+    }
+
     if (match(TokenType::AMPERSAND)) {
         const Token opTok = previousToken();
         const bool isMutBorrow = match(TokenType::MUT);
@@ -1754,6 +1855,12 @@ std::unique_ptr<ProgramASTNode> Parser::parse() {
     program->span = program->statements.empty()
         ? Span::merge(tokenSpan(firstTok), tokenSpan(endTok))
         : Span::merge(program->statements.front()->span, lastSp);
+    program->statements.insert(
+        program->statements.begin(),
+        std::make_move_iterator(hoistedClosures_.begin()),
+        std::make_move_iterator(hoistedClosures_.end())
+    );
+    hoistedClosures_.clear();
     return program;
 }
 
@@ -1779,8 +1886,23 @@ std::unique_ptr<ASTNode> Parser::parseStatement() {
             return parseEnumDecl();
         case TokenType::IMPL:
             return parseImplBlock();
+ case TokenType::TRAIT:
+ return parseTraitDecl();
         case TokenType::EXTERN:
             return parseExternFunction();
+        case TokenType::ASYNC: {
+            const Token kwTok = advance();
+            if (peek().type == TokenType::DO) {
+                auto fn = parseFunction(false, true);
+                if (fn) {
+                    fn->isAsync = true;
+                    fn->span = Span::merge(tokenSpan(kwTok), fn->span);
+                }
+                return fn;
+            }
+            addError(kwTok.line, "expected 'do' after 'async'", &kwTok);
+            return nullptr;
+        }
         case TokenType::UNSAFE: {
             const Token kwTok = advance();
             if (peek().type == TokenType::EXTERN) {
@@ -2022,12 +2144,46 @@ std::unique_ptr<ASTNode> Parser::parseEnumDecl() {
     return node;
 }
 
+std::unique_ptr<ASTNode> Parser::parseTraitDecl() {
+    const Token kwTok = advance();
+    const Token nameTok = consume(TokenType::IDENTIFIER, "expected trait name after 'trait'");
+    std::string traitName = nameTok.length > 0 ? std::string(lexeme(nameTok)) : "";
+    auto genParams = parseGenericParams();
+    std::vector<std::unique_ptr<FunctionASTNode>> methods;
+    if (match(TokenType::LBRACE)) {
+        while (peek().type != TokenType::END_OF_FILE && peek().type != TokenType::RBRACE) {
+            if (peek().type == TokenType::DO) {
+                auto fn = parseFunction(true, true);
+                if (fn) methods.push_back(std::move(fn));
+            } else {
+                advance();
+            }
+        }
+        consume(TokenType::RBRACE, "expected '}' to close trait block");
+    }
+    auto node = std::make_unique<TraitDeclASTNode>(std::move(traitName), std::move(genParams), std::move(methods));
+    node->span = Span::merge(tokenSpan(kwTok), tokenSpan(previousToken()));
+    return node;
+}
+
 std::unique_ptr<ASTNode> Parser::parseImplBlock() {
     const Token kwTok = advance();
     auto genParams = parseGenericParams();
     std::string targetType;
+    std::string traitName;
     if (peek().type == TokenType::IDENTIFIER || isPrimitiveTypeToken(peek().type)) {
-        targetType = std::string(lexeme(advance()));
+        std::string first = std::string(lexeme(advance()));
+        if (match(TokenType::FOR)) {
+            traitName = std::move(first);
+            if (peek().type == TokenType::IDENTIFIER || isPrimitiveTypeToken(peek().type)) {
+                targetType = std::string(lexeme(advance()));
+            } else {
+                const Token cur = peek();
+                addError(cur.line, "expected target type after 'for' in impl block", &cur);
+            }
+        } else {
+            targetType = std::move(first);
+        }
     } else {
         const Token cur = peek();
         addError(cur.line, "expected target type in impl block", &cur);
@@ -2049,6 +2205,7 @@ std::unique_ptr<ASTNode> Parser::parseImplBlock() {
     }
 
     auto node = std::make_unique<ImplBlockASTNode>(std::move(targetType), std::move(genParams), std::move(methods));
+ node->traitName = std::move(traitName);
     node->span = Span::merge(tokenSpan(kwTok), tokenSpan(previousToken()));
     return node;
 }
@@ -2364,7 +2521,8 @@ std::unique_ptr<FunctionASTNode> Parser::parseFunction(bool isMethod, bool allow
         false,
         isMethod
     );
-    fn->span = Span::merge(tokenSpan(kwTok), endSp);
+    fn->traitBounds = std::move(lastTraitBounds);
+ fn->span = Span::merge(tokenSpan(kwTok), endSp);
     return fn;
 }
 

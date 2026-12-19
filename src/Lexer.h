@@ -22,10 +22,15 @@ enum class TokenType : uint8_t {
     FN,
     EXTERN,
     UNSAFE,
+ ASYNC,
+ AWAIT,
+ MACRO,
+ COMPTIME,
     STRUCT,
     UNION,
     ENUM,
     IMPL,
+ TRAIT,
     SELF,
     MODULE,
     IMPORT,
@@ -72,6 +77,7 @@ enum class TokenType : uint8_t {
     HEX_LITERAL,
     BINARY_LITERAL,
     CHAR_LITERAL,
+ LIFETIME,
     STRING_LITERAL,
 
     // Operators

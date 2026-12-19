@@ -225,6 +225,110 @@ void OwnershipDiagnostics::emitCallBorrowConflict(const Place& place,
              "passing overlapping mutable and shared borrows to the same call violates aliasing safety");
 }
 
+void OwnershipDiagnostics::emitMissingLifetime(const std::string& fnName, uint32_t line, uint32_t col, uint32_t len) {
+    pushDiag("O110",
+             "missing lifetime specifier on return type of '" + fnName + "'",
+             line, col, len,
+             CodeGenSeverity::Error,
+             "add a lifetime parameter, e.g. do " + fnName + "<'a>(x: &'a i32, y: &'a i32) -> &'a i32",
+             "function takes multiple references so the compiler cannot infer which lifetime the returned reference borrows from");
+}
+
+void OwnershipDiagnostics::emitLifetimeTooShort(const std::string& argName, const std::string& holderName,
+                                                const std::string& fnName, uint32_t declLine,
+                                                uint32_t useLine, uint32_t col, uint32_t len) {
+    std::ostringstream note;
+    note << "'" << argName << "' is borrowed in call to '" << fnName << "' and dropped before '" << holderName << "' is used here";
+    if (declLine > 0) note << " (borrowed at line " << declLine << ")";
+    pushDiag("O111",
+             "'" + argName + "' does not live long enough for '" + holderName + "'",
+             useLine, col, len,
+             CodeGenSeverity::Error,
+             "move '" + argName + "' to a longer-lived outer scope or return an owned value instead",
+             note.str());
+}
+
+void OwnershipDiagnostics::emitLifetimeReturnMismatch(const std::string& varName, const std::string& actualLt,
+                                                      const std::string& expectedLt,
+                                                      uint32_t line, uint32_t col, uint32_t len) {
+    pushDiag("O112",
+             "lifetime mismatch: returning '" + varName + "' with lifetime '" + actualLt + "', expected '" + expectedLt + "'",
+             line, col, len,
+             CodeGenSeverity::Error,
+             "ensure the returned reference shares lifetime '" + expectedLt + "' or unify both parameters to the same lifetime",
+             "function return type promises lifetime '" + expectedLt + "'");
+}
+
+void OwnershipDiagnostics::emitMissingTraitMethod(const std::string& traitName, const std::string& typeName,
+                                                    const std::string& methodName, uint32_t line, uint32_t col, uint32_t len) {
+    pushDiag("T001",
+             "not all trait items implemented, missing: '" + methodName + "' in impl '" + traitName + "' for '" + typeName + "'",
+             line, col, len,
+             CodeGenSeverity::Error,
+             "add 'do " + methodName + "(...)' inside 'impl " + traitName + " for " + typeName + "'",
+             "trait '" + traitName + "' requires method '" + methodName + "'");
+}
+
+void OwnershipDiagnostics::emitTraitBoundNotSatisfied(const std::string& fnName, const std::string& typeName,
+                                                        const std::string& traitName, uint32_t line, uint32_t col, uint32_t len) {
+    pushDiag("T002",
+             "the trait bound '" + typeName + ": " + traitName + "' is not satisfied in call to '" + fnName + "'",
+             line, col, len,
+             CodeGenSeverity::Error,
+             "add 'impl " + traitName + " for " + typeName + " { ... }' before calling '" + fnName + "'",
+             "function '" + fnName + "' requires its generic argument to implement '" + traitName + "'");
+}
+
+void OwnershipDiagnostics::emitUnknownTrait(const std::string& traitName, uint32_t line, uint32_t col, uint32_t len) {
+    pushDiag("T003",
+             "cannot find trait '" + traitName + "' in this scope",
+             line, col, len,
+             CodeGenSeverity::Error,
+             "declare 'trait " + traitName + " { ... }' before implementing it",
+             "");
+}
+
+void OwnershipDiagnostics::emitAwaitOutsideAsync(uint32_t line, uint32_t col, uint32_t len) {
+    pushDiag("A001",
+             "'await' is only allowed inside 'async do' functions",
+             line, col, len,
+             CodeGenSeverity::Error,
+             "mark the enclosing function as 'async do' or remove 'await'",
+             "synchronous functions cannot suspend at an await point");
+}
+
+void OwnershipDiagnostics::emitNonSendAcrossAwait(const std::string& holderVar, const std::string& targetVar,
+                                                    uint32_t borrowLine, uint32_t awaitLine, uint32_t col, uint32_t len) {
+    std::ostringstream note;
+    note << "borrow of '" << targetVar << "' held by '" << holderVar << "' (from line " << borrowLine << ") is live across this await";
+    pushDiag("A002",
+             "borrow '" + holderVar + "' cannot be held across an 'await' point",
+             awaitLine, col, len,
+             CodeGenSeverity::Error,
+             "finish using '" + holderVar + "' before the 'await' so the async task remains Send-safe",
+             note.str());
+}
+
+void OwnershipDiagnostics::emitNotSend(const std::string& exprName, const std::string& typeName,
+                                         const std::string& reason, uint32_t line, uint32_t col, uint32_t len) {
+    pushDiag("O120",
+             "'" + exprName + "' (type '" + typeName + "') cannot be sent between threads safely",
+             line, col, len,
+             CodeGenSeverity::Error,
+             "type '" + typeName + "' does not satisfy 'Send'; move owned data or remove raw pointers before spawning a thread",
+             reason);
+}
+
+void OwnershipDiagnostics::emitNotSync(const std::string& exprName, const std::string& typeName,
+                                         const std::string& reason, uint32_t line, uint32_t col, uint32_t len) {
+    pushDiag("O121",
+             "'" + exprName + "' (type '" + typeName + "') cannot be shared between threads safely",
+             line, col, len,
+             CodeGenSeverity::Error,
+             "type '" + typeName + "' does not satisfy 'Sync'; clone/move an owned value instead of sharing a reference across threads",
+             reason);
+}
+
 void OwnershipDiagnostics::emitUnsafeExternCall(const std::string& fnName,
                                                   uint32_t line, uint32_t col, uint32_t len) {
     pushDiag("O109",

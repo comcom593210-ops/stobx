@@ -1767,6 +1767,12 @@ void SemanticAnalyzer::visit(IndexASTNode& node) {
     lastExprType = makeErrorType();
 }
 
+void SemanticAnalyzer::visit(AwaitASTNode& node) {
+    lastExprType = evalExpr(node.operand.get());
+    lastExprIsLValue = false;
+    lastExprIsMutable = false;
+}
+
 void SemanticAnalyzer::visit(TryASTNode& node) {
     TypeInfo opTy = evalExpr(node.operand.get());
     if (opTy.isError()) {
@@ -1774,6 +1780,23 @@ void SemanticAnalyzer::visit(TryASTNode& node) {
         return;
     }
     if (!opTy.isPointer() && !opTy.isString()) {
+        if (opTy.kind == TypeInfo::Kind::Struct) {
+            if (StructInfo* si = findCompositeInfo(opTy.name)) {
+                bool hasFlag = false;
+                bool hasVal = false;
+                TypeSpec valSpec;
+                for (const auto& f : si->rawFields) {
+                    if (f.name == "is_ok" || f.name == "is_some") hasFlag = true;
+                    if (f.name == "value") { hasVal = true; valSpec = f.type; }
+                }
+                if (hasFlag && hasVal) {
+                    lastExprType = resolveTypeSpec(valSpec, valSpec.name, node.span);
+                    lastExprIsLValue = false;
+                    lastExprIsMutable = false;
+                    return;
+                }
+            }
+        }
         recordDiagnostic(CodeGenDiag::makeUnsupportedOperator(
             currentFile,
             "?",
@@ -1940,6 +1963,25 @@ void SemanticAnalyzer::visit(FunctionCallASTNode& node) {
         return;
     }
 
+    if (!hasImplicitSelf) {
+        if (SymbolInfo* varSym = lookupSymbol(fnName)) {
+            if (varSym->type.kind == TypeInfo::Kind::Function) {
+                for (const auto& arg : node.arguments) {
+                    evalExpr(arg.get());
+                }
+                if (const FunctionSignature* targetSig = findFunctionSignature(varSym->type.name)) {
+                    lastExprType = targetSig->returnType;
+                } else if (varSym->type.elementType) {
+                    lastExprType = *varSym->type.elementType;
+                } else {
+                    lastExprType = makeBuiltinType("i32");
+                }
+                lastExprIsLValue = false;
+                lastExprIsMutable = false;
+                return;
+            }
+        }
+    }
     const FunctionSignature* sig = findFunctionSignature(fnName);
     if (!sig) {
         const auto it = functions.find(fnName);
@@ -3048,6 +3090,8 @@ void SemanticAnalyzer::analyzeFunctionBody(FunctionASTNode& fn, bool isMethod, c
 void SemanticAnalyzer::visit(FunctionASTNode& node) {
     analyzeFunctionBody(node, false, {});
 }
+
+void SemanticAnalyzer::visit(TraitDeclASTNode& node) { (void)node; }
 
 void SemanticAnalyzer::visit(ImplBlockASTNode& node) {
     const std::string targetName = currentModulePrefix.empty()
