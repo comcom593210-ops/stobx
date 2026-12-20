@@ -96,6 +96,12 @@ bool isStatementBoundaryToken(TokenType t) noexcept {
         case TokenType::TRAIT:
  case TokenType::IMPL:
         case TokenType::EXTERN:
+ case TokenType::READ:
+ case TokenType::EDIT:
+ case TokenType::OWN:
+ case TokenType::AUTO:
+ case TokenType::TASK:
+ case TokenType::RAW:
  case TokenType::ASYNC:
  case TokenType::UNSAFE:
  case TokenType::MODULE:
@@ -904,7 +910,7 @@ void Parser::synchronize() noexcept {
             t == TokenType::TRAIT ||
  t == TokenType::IMPL ||
             t == TokenType::EXTERN ||
- t == TokenType::ASYNC ||
+ t == TokenType::READ || t == TokenType::EDIT || t == TokenType::OWN || t == TokenType::AUTO || t == TokenType::TASK || t == TokenType::RAW || t == TokenType::ASYNC ||
  t == TokenType::UNSAFE ||
             t == TokenType::MODULE ||
             t == TokenType::IMPORT ||
@@ -1890,6 +1896,41 @@ std::unique_ptr<ASTNode> Parser::parseStatement() {
  return parseTraitDecl();
         case TokenType::EXTERN:
             return parseExternFunction();
+        case TokenType::READ:
+        case TokenType::EDIT:
+        case TokenType::OWN:
+        case TokenType::AUTO:
+        case TokenType::TASK:
+        case TokenType::RAW: {
+            const Token firstTok = peek();
+            uint8_t flags = 0;
+            bool sawAsync = false;
+            bool sawUnsafe = false;
+            while (cursor < tokens.size()) {
+                auto tt = peek().type;
+                if (tt == TokenType::READ) { flags |= INTENT_READ; advance(); }
+                else if (tt == TokenType::EDIT) { flags |= INTENT_EDIT; advance(); }
+                else if (tt == TokenType::OWN) { flags |= INTENT_OWN; advance(); }
+                else if (tt == TokenType::AUTO) { flags |= INTENT_AUTO; advance(); }
+                else if (tt == TokenType::TASK) { flags |= INTENT_TASK; advance(); }
+                else if (tt == TokenType::RAW) { flags |= INTENT_RAW; advance(); }
+                else if (tt == TokenType::ASYNC) { sawAsync = true; advance(); }
+                else if (tt == TokenType::UNSAFE) { sawUnsafe = true; advance(); }
+                else break;
+            }
+            if (peek().type != TokenType::DO) {
+                addError(firstTok.line, "expected 'do' after intent keyword(s)", &firstTok);
+                return nullptr;
+            }
+            auto fn = parseFunction(false, true);
+            if (fn) {
+                fn->intentFlags = flags;
+                if (sawAsync || (flags & INTENT_TASK)) fn->isAsync = true;
+                if (sawUnsafe || (flags & INTENT_RAW)) fn->isUnsafe = true;
+                fn->span = Span::merge(tokenSpan(firstTok), fn->span);
+            }
+            return fn;
+        }
         case TokenType::ASYNC: {
             const Token kwTok = advance();
             if (peek().type == TokenType::DO) {

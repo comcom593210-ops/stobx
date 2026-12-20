@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <algorithm>
 #include <vector>
 
 namespace stobx::ownership {
@@ -39,6 +40,13 @@ public:
 
     void pushScope();
     void popScope();
+ void expireTemporaryLoans() {
+        activeLoans_.erase(
+            std::remove_if(activeLoans_.begin(), activeLoans_.end(),
+                           [](const Loan& l) { return l.holderVar.empty(); }),
+            activeLoans_.end());
+    }
+
     int scopeDepth() const { return scopeDepth_; }
 
     // Create a borrow of 'place' (returns loan id). Checks O101 conflicts.

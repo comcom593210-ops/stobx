@@ -1,8 +1,17 @@
-do g(a:i32,b:i32) ->i32 {
-return a*b;
+struct Stats { spaces: i64; }
+
+edit do bumpSpaces(st: Stats) {
+    st.spaces = st.spaces + 1;
 }
-do main()->i32 {
-    let g :i32 = g (6,6);
-    pri(g);
-    return 0 ;
+
+auto do cleanFn(x: i64) -> i64 {
+    return x + 1;
+}
+
+do main() -> i32 {
+    let mut st: Stats = Stats { spaces: 0 };
+    bumpSpaces(st);
+    pri(st.spaces);
+    pri(cleanFn(41));
+    return 0;
 }

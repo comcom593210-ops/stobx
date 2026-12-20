@@ -32,6 +32,7 @@ add_executable(stobx_llvm
     src/ownership/OwnershipDiagnostics.cpp
     src/ownership/MoveTracker.cpp
     src/ownership/OwnershipChecker.cpp
+ src/ownership/OwnershipSynthesizer.cpp
     src/ownership/BorrowChecker.cpp
     src/ownership/DropElaborator.cpp
 )

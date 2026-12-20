@@ -7,6 +7,7 @@
 #include "SP.h"
 #include "SemanticAnalyzer.h"
 #include "ownership/OwnershipChecker.h"
+#include "ownership/OwnershipSynthesizer.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -34,6 +35,9 @@ struct CliOptions {
     std::string inputPath;
     bool skipCorrectionPrompt = false;
     bool runAfterBuild = false;
+ bool explainOwnership = false;
+ bool strictIntent = false;
+    bool autoFixIntent = false;
 };
 
 bool parseCliArgs(int argc, char* argv[], CliOptions& opts) {
@@ -43,7 +47,13 @@ bool parseCliArgs(int argc, char* argv[], CliOptions& opts) {
             opts.skipCorrectionPrompt = true;
         } else if (arg == "--run") {
             opts.runAfterBuild = true;
-        } else if (!arg.empty() && arg[0] == '-') {
+        } else if (arg == "--explain") {
+ opts.explainOwnership = true;
+ } else if (arg == "--fix") {
+            opts.autoFixIntent = true;
+        } else if (arg == "--strict-intent") {
+ opts.strictIntent = true;
+ } else if (!arg.empty() && arg[0] == '-') {
             std::cerr << "Error: Unknown option: " << arg << "\n";
             return false;
         } else if (opts.inputPath.empty()) {
@@ -55,7 +65,7 @@ bool parseCliArgs(int argc, char* argv[], CliOptions& opts) {
     }
 
     if (opts.inputPath.empty()) {
-        std::cerr << "Usage: ./stobx [--no-fix] [--run] <filename.stobx>\n";
+        std::cerr << "Usage: ./stobx [--no-fix] [--run] [--explain] [--strict-intent] [--fix] <filename.stobx>\n";
         return false;
     }
 
@@ -632,6 +642,16 @@ int main(int argc, char* argv[]) {
             resolveFileImports(ast.get(), importBase, loadedImports);
         }
 
+        stobx::ownership::SynthesizerOptions synthOpts;
+        synthOpts.explain = opts.explainOwnership;
+        synthOpts.strictIntent = opts.strictIntent;
+        synthOpts.autoFix = opts.autoFixIntent;
+        stobx::ownership::OwnershipSynthesizer ownershipSynth(synthOpts);
+        ownershipSynth.synthesize(ast.get(), opts.inputPath, sourceCode);
+        if (!ownershipSynth.hasErrors()) ownershipSynth.saveContracts(opts.inputPath + ".contracts");
+        if (ownershipSynth.hasErrors()) {
+            return 1;
+        }
         SemanticAnalyzer semanticAnalyzer;
         semanticAnalyzer.analyze(ast.get(), opts.inputPath, sourceCode);
         if (semanticAnalyzer.hasErrors()) {

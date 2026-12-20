@@ -808,6 +808,12 @@ Token Lexer::scanInvalidUtf8Sequence(
 }
 
 TokenType Lexer::resolveKeyword(std::string_view lexeme) noexcept {
+    if (lexeme == "read") return TokenType::READ;
+    if (lexeme == "edit") return TokenType::EDIT;
+    if (lexeme == "own") return TokenType::OWN;
+    if (lexeme == "auto") return TokenType::AUTO;
+    if (lexeme == "task") return TokenType::TASK;
+    if (lexeme == "raw") return TokenType::RAW;
     if (lexeme == "comptime") return TokenType::COMPTIME;
  switch (lexeme.size()) {
         case 2:
@@ -1134,6 +1140,12 @@ const char* tokenTypeName(TokenType type) noexcept {
  case TokenType::AWAIT: return "AWAIT";
  case TokenType::MACRO: return "MACRO";
  case TokenType::COMPTIME: return "COMPTIME";
+ case TokenType::READ: return "READ";
+ case TokenType::EDIT: return "EDIT";
+ case TokenType::OWN: return "OWN";
+ case TokenType::AUTO: return "AUTO";
+ case TokenType::TASK: return "TASK";
+ case TokenType::RAW: return "RAW";
         case TokenType::SELF: return "SELF";
         case TokenType::MODULE: return "MODULE";
         case TokenType::IMPORT: return "IMPORT";

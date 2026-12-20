@@ -909,6 +909,7 @@ if (auto* v = dynamic_cast<VariableASTNode*>(node)) {
  if (!arg) continue;
             checkExprConsume(arg.get(), "passed by value to '" + callName + "'");
         }
+ borrowChecker_.expireTemporaryLoans();
         return;
     }
 

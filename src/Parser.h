@@ -787,6 +787,15 @@ public:
     void accept(ASTVisitor& visitor) override;
 };
 
+enum IntentFlag : uint8_t {
+    INTENT_NONE = 0,
+    INTENT_READ = 1 << 0,
+    INTENT_EDIT = 1 << 1,
+    INTENT_OWN = 1 << 2,
+    INTENT_AUTO = 1 << 3,
+    INTENT_TASK = 1 << 4,
+    INTENT_RAW = 1 << 5
+};
 class FunctionASTNode : public ASTNode {
 public:
     std::string name;
@@ -797,6 +806,7 @@ public:
     bool isMethod = false;
     bool isUnsafe = false;
  bool isAsync = false;
+ uint8_t intentFlags = 0;
  std::vector<std::pair<std::string, std::string>> traitBounds;
 
     std::vector<std::unique_ptr<ParameterASTNode>> parameters;
