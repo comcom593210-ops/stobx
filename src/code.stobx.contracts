@@ -1,0 +1,4 @@
+pickFirst|1|a:read:i64,b:read:i64|ref:a
+consume|4|nums:own:List|none
+longest|1|a:read:string,b:read:string|ref:b
+scanText|2|src:read:string,stats:edit:Stats,out:edit:List|ref:src

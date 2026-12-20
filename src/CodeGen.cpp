@@ -5658,6 +5658,16 @@ void CodeGen::visit(FunctionCallASTNode& node) {
         }
         consumeTempString(argVal);
         callArgs.push_back(argVal);
+        if (!argTy.isPointer() && (argTy.isListType() || argTy.kind == TypeInfo::Kind::Struct) && i < node.arguments.size()) {
+            if (auto* argVar = dynamic_cast<VariableASTNode*>(node.arguments[i].get())) {
+                if (auto* srcB = lookupVariable(argVar->name)) {
+                    if (srcB->pointer && !srcB->typeInfo.isPointer()) {
+                        std::unordered_set<std::string> mv;
+                        emitMoveZeroValue(srcB->pointer, srcB->typeInfo, mv);
+                    }
+                }
+            }
+        }
     }
 
     const bool isVoidCall = fnTy->getReturnType()->isVoidTy();

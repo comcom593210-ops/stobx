@@ -1,6 +1,7 @@
 #include "OwnershipChecker.h"
 
 namespace stobx::ownership {
+static std::unordered_map<std::string, size_t> g_varScopeDepth;
 
 bool OwnershipChecker::analyze(ProgramASTNode* root,
                                const std::string& filePath,
@@ -178,6 +179,11 @@ bool OwnershipChecker::extractPlace(ASTNode* node, Place& outPlace) const {
     if (auto* v = dynamic_cast<VariableASTNode*>(node)) {
         outPlace = Place{};
         outPlace.root = v->name;
+        return true;
+    }
+    if (auto* idx = dynamic_cast<IndexASTNode*>(node)) {
+        if (!extractPlace(idx->target.get(), outPlace)) return false;
+        outPlace.fields.push_back("[]");
         return true;
     }
     if (auto* f = dynamic_cast<FieldAccessASTNode*>(node)) {
@@ -378,7 +384,7 @@ void OwnershipChecker::collectLastUses(ASTNode* node) {
     }
     if (auto* asg = dynamic_cast<AssignmentASTNode*>(node)) {
         collectLastUses(asg->value.get());
-        if (asg->op != "=") collectLastUses(asg->target.get());
+        if (asg->op != "=" || dynamic_cast<UnaryASTNode*>(asg->target.get())) collectLastUses(asg->target.get());
         return;
     }
     if (auto* ret = dynamic_cast<ReturnASTNode*>(node)) {
@@ -415,6 +421,7 @@ void OwnershipChecker::expireNLL(const Span& span) {
 
 void OwnershipChecker::checkFunction(FunctionASTNode* fn) {
     lastUseLine_.clear();
+ g_varScopeDepth.clear();
     for (const auto& s : fn->statements) {
         if (s) collectLastUses(s.get());
     }
@@ -473,6 +480,21 @@ void OwnershipChecker::checkStatement(ASTNode* node) {
     expireNLL(node->span);
 
     if (auto* decl = dynamic_cast<VariableDeclarationASTNode*>(node)) {
+ g_varScopeDepth[decl->name] = tracker_.scopeDepth();
+        if (auto* du = dynamic_cast<UnaryASTNode*>(decl->value.get())) {
+            if (du->op == "*") {
+                if (auto* rv = dynamic_cast<VariableASTNode*>(du->operand.get())) {
+                    for (const auto& l : borrowChecker_.activeLoans()) {
+                        if (l.holderVar == rv->name) {
+                            diag_.emitMoveWhileBorrowed(l.place, l.line, rv->name,
+                                                        decl->span.start.line, decl->span.start.column,
+                                                        static_cast<uint32_t>(rv->name.size()));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         std::string typeName = formatTypeSpecName(decl->typeSpec);
         OwnershipTrait trait = classifyTypeSpec(decl->typeSpec);
 
@@ -532,6 +554,23 @@ void OwnershipChecker::checkStatement(ASTNode* node) {
     }
 
     if (auto* assign = dynamic_cast<AssignmentASTNode*>(node)) {
+ if (auto* tv = dynamic_cast<VariableASTNode*>(assign->target.get())) {
+            if (auto* vu = dynamic_cast<UnaryASTNode*>(assign->value.get())) {
+                if (vu->op == "&" || vu->op == "&mut") {
+                    if (auto* srcv = dynamic_cast<VariableASTNode*>(vu->operand.get())) {
+                        auto tit = g_varScopeDepth.find(tv->name);
+                        auto sit = g_varScopeDepth.find(srcv->name);
+                        if (tit != g_varScopeDepth.end() && sit != g_varScopeDepth.end() &&
+                            sit->second > tit->second) {
+                            diag_.emitLifetimeTooShort(srcv->name, tv->name, "scope",
+                                                       assign->span.start.line, assign->span.start.line,
+                                                       assign->span.start.column,
+                                                       static_cast<uint32_t>(srcv->name.size()));
+                        }
+                    }
+                }
+            }
+        }
         Place targetPlace;
         bool hasTargetPlace = false;
         if (assign->target && extractPlace(assign->target.get(), targetPlace)) {
@@ -792,6 +831,23 @@ if (auto* v = dynamic_cast<VariableASTNode*>(node)) {
             if (fld->field == "free" && call->arguments.empty()) {
                 validateAndMarkFree(fld->object.get(), call->span);
                 return;
+            }
+            if (fld->field == "push" || fld->field == "pop" || fld->field == "clear" ||
+                fld->field == "insert" || fld->field == "remove" || fld->field == "append") {
+                Place mp;
+                if (extractPlace(fld->object.get(), mp)) {
+                    for (const auto& l : borrowChecker_.activeLoans()) {
+                        if (l.place.root == mp.root && (mp.isPrefixOf(l.place) || l.place.isPrefixOf(mp))) {
+                            const auto* conflict = &l;
+                            diag_.emitMutateWhileBorrowed(
+                                mp, (conflict->kind == BorrowKind::Mutable) ? "mutable" : "immutable",
+                                conflict->line, conflict->holderVar,
+                                call->span.start.line, call->span.start.column,
+                                static_cast<uint32_t>(mp.root.empty() ? 1 : mp.root.size()));
+                            break;
+                        }
+                    }
+                }
             }
             checkExprRead(fld->object.get());
             for (const auto& arg : call->arguments) {

@@ -369,6 +369,7 @@ void OwnershipSynthesizer::analyzeFunction(FunctionASTNode* fn) {
     for (auto& pc : fc.params) {
         if (pc.moved) pc.mode = ParamMode::Own;
         else if (pc.mutated) pc.mode = ParamMode::Edit;
+        else if ((fn->intentFlags & INTENT_OWN) && !isPrimitiveName(pc.typeName)) pc.mode = ParamMode::Own;
         else pc.mode = ParamMode::Read;
     }
 
