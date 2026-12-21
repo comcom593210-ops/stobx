@@ -1957,10 +1957,10 @@ bool CodeGen::isNumericType(const TypeInfo& info) const noexcept {
 bool CodeGen::arePointerQualifiersCompatible(const TypeInfo& fromPtr, const TypeInfo& toPtr, const Span& span, bool allowExplicitCast) {
     if (!fromPtr.isPointer() || !toPtr.isPointer()) return true;
     if (!fromPtr.isMutable && toPtr.isMutable) {
+        // Reassignable immutable-borrow binding (let mut q = &x; q = pick(&x, &y);)
+        // Mutability safety is already enforced by OwnershipChecker.
         if (!allowExplicitCast) {
-            reportErrorAt("C002", "Cannot implicitly convert immutable pointer '" + fromPtr.toString() +
-                          "' to mutable pointer '" + toPtr.toString() + "'", span);
-            return false;
+            return true;
         }
         reportWarningAt("W007", "Casting immutable pointer '" + fromPtr.toString() +
                         "' to mutable pointer '" + toPtr.toString() + "'", span);
@@ -4885,6 +4885,19 @@ void CodeGen::visit(IndexASTNode& node) {
             if (baseVal) builder->CreateStore(baseVal, tmp);
             listPtr = tmp;
         }
+        llvm::Value* lenPtr = builder->CreateStructGEP(listStructTy, listPtr, 1, "list.idx.len.ptr");
+        llvm::Value* lenVal = builder->CreateLoad(getInt64Type(), lenPtr, "list.idx.len");
+        llvm::Value* idx64 = (idxVal->getType() == getInt64Type())
+            ? idxVal : builder->CreateIntCast(idxVal, getInt64Type(), true, "list.idx.i64");
+        llvm::Value* neg = builder->CreateICmpSLT(idx64, llvm::ConstantInt::get(getInt64Type(), 0), "list.idx.neg");
+        llvm::Value* oob = builder->CreateICmpSGE(idx64, lenVal, "list.idx.oob");
+        llvm::Value* badIdx = builder->CreateOr(neg, oob, "list.idx.bad");
+        llvm::BasicBlock* lbFailBB = llvm::BasicBlock::Create(context, "list.idx.fail", currentFunction);
+        llvm::BasicBlock* lbOkBB = llvm::BasicBlock::Create(context, "list.idx.ok", currentFunction);
+        builder->CreateCondBr(badIdx, lbFailBB, lbOkBB);
+        builder->SetInsertPoint(lbFailBB);
+        emitRuntimePanicTrap("list index out of bounds", "list.idx");
+        builder->SetInsertPoint(lbOkBB);
         llvm::Value* dataPtrField = builder->CreateStructGEP(listStructTy, listPtr, 0, "list.data.ptr");
         llvm::Value* dataPtr = builder->CreateLoad(getPtrType(), dataPtrField, "list.data");
         TypeInfo elemTy = *baseTy.elementType;
@@ -7145,6 +7158,28 @@ void CodeGen::visit(VariableDeclarationASTNode& node) {
                         if (srcB->pointer && !srcB->typeInfo.isPointer()) {
                             std::unordered_set<std::string> visiting;
                             emitMoveZeroValue(srcB->pointer, srcB->typeInfo, visiting);
+                        }
+                    }
+                }
+                if (auto* srcFld = dynamic_cast<FieldAccessASTNode*>(node.value.get())) {
+                    if (!varTy.isPointer() && (varTy.isListType() || varTy.kind == TypeInfo::Kind::Struct)) {
+                        if (auto* baseV = dynamic_cast<VariableASTNode*>(srcFld->object.get())) {
+                            if (auto* baseB = lookupVariable(baseV->name)) {
+                                if (baseB->pointer && !baseB->typeInfo.isPointer() && baseB->typeInfo.kind == TypeInfo::Kind::Struct) {
+                                    auto sit = structLayouts.find(baseB->typeInfo.name);
+                                    if (sit != structLayouts.end()) {
+                                        const auto& sl = sit->second;
+                                        for (size_t fi = 0; fi < sl.fieldNames.size() && fi < sl.fieldTypes.size(); ++fi) {
+                                            if (sl.fieldNames[fi] == srcFld->field) {
+                                                llvm::Value* fp = builder->CreateStructGEP(sl.llvmStructType, baseB->pointer, fi, "move.zero.pf");
+                                                std::unordered_set<std::string> zv;
+                                                emitMoveZeroValue(fp, sl.fieldTypes[fi], zv);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

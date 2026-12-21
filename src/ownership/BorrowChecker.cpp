@@ -170,7 +170,7 @@ void BorrowChecker::expireBeforeLine(uint32_t currentLine, const std::unordered_
                        [currentLine, &lastUseLine, this](const Loan& loan) {
                            if (loan.holderVar.empty()) return false;
                            auto it = lastUseLine.find(loan.holderVar);
-                           if (it != lastUseLine.end() && it->second < currentLine) {
+                           if ((it == lastUseLine.end() && loan.line < currentLine) || (it != lastUseLine.end() && it->second < currentLine)) {
                                auto hIt = holderToLoan_.find(loan.holderVar);
                                if (hIt != holderToLoan_.end() && hIt->second == loan.id) {
                                    holderToLoan_.erase(hIt);

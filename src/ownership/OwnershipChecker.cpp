@@ -2,6 +2,8 @@
 
 namespace stobx::ownership {
 static std::unordered_map<std::string, size_t> g_varScopeDepth;
+static bool g_deferTempExpire = false;
+static std::unordered_set<std::string> g_loopReinitVars;
 
 bool OwnershipChecker::analyze(ProgramASTNode* root,
                                const std::string& filePath,
@@ -268,7 +270,7 @@ void OwnershipChecker::validatePlaceRead(const Place& place, const Span& span) {
 void OwnershipChecker::checkLoopMove(const Place& place, const TrackedBinding* binding, const Span& span) {
     if (!binding || !currentInLoop_) return;
     if (binding->trait == OwnershipTrait::Copy) return;
-    if (binding->loopDepthDeclared < tracker_.loopDepth()) {
+    if (binding->loopDepthDeclared < tracker_.loopDepth() && !g_loopReinitVars.count(place.root)) {
         diag_.emitMoveInLoop(place, binding->typeName, span.start.line, span.start.column,
                              static_cast<uint32_t>(place.root.empty() ? 1 : place.root.size()));
     }
@@ -539,7 +541,18 @@ void OwnershipChecker::checkStatement(ASTNode* node) {
                     }
                 }
             }
-            checkExprConsume(decl->value.get(), "moved into '" + decl->name + "'");
+            {
+ bool _defer = false;
+ if (dynamic_cast<StructLiteralASTNode*>(decl->value.get())) _defer = true;
+                if (auto* _cv = dynamic_cast<FunctionCallASTNode*>(decl->value.get())) {
+ auto _sit = fnSigs_.find(_cv->name);
+ if (_sit != fnSigs_.end() && _sit->second.returnIsRef) _defer = true;
+ }
+ bool _prevD = g_deferTempExpire;
+ if (_defer) g_deferTempExpire = true;
+ checkExprConsume(decl->value.get(), "moved into '" + decl->name + "'");
+ if (_defer) { borrowChecker_.bindTemporaryLoansTo(decl->name); g_deferTempExpire = _prevD; }
+ }
         }
 
         int declPtrDepth = static_cast<int>(decl->typeSpec.pointerDepth);
@@ -554,20 +567,24 @@ void OwnershipChecker::checkStatement(ASTNode* node) {
     }
 
     if (auto* assign = dynamic_cast<AssignmentASTNode*>(node)) {
- if (auto* tv = dynamic_cast<VariableASTNode*>(assign->target.get())) {
+ std::string _tname = assign->name;
+        if (auto* _tv = dynamic_cast<VariableASTNode*>(assign->target.get())) _tname = _tv->name;
+        if (!_tname.empty()) {
             if (auto* vu = dynamic_cast<UnaryASTNode*>(assign->value.get())) {
                 if (vu->op == "&" || vu->op == "&mut") {
                     if (auto* srcv = dynamic_cast<VariableASTNode*>(vu->operand.get())) {
-                        auto tit = g_varScopeDepth.find(tv->name);
+                        auto tit = g_varScopeDepth.find(_tname);
                         auto sit = g_varScopeDepth.find(srcv->name);
                         if (tit != g_varScopeDepth.end() && sit != g_varScopeDepth.end() &&
                             sit->second > tit->second) {
-                            diag_.emitLifetimeTooShort(srcv->name, tv->name, "scope",
+                            diag_.emitLifetimeTooShort(srcv->name, _tname, "scope",
                                                        assign->span.start.line, assign->span.start.line,
                                                        assign->span.start.column,
                                                        static_cast<uint32_t>(srcv->name.size()));
                         }
                     }
+                    checkBorrowExpr(vu, _tname);
+                    borrowChecker_.promoteLoansForHolder(_tname, 0);
                 }
             }
         }
@@ -599,6 +616,7 @@ void OwnershipChecker::checkStatement(ASTNode* node) {
             if (auto* un = dynamic_cast<UnaryASTNode*>(assign->value.get())) {
                 if (un->op == "&" || un->op == "&mut") {
                     checkBorrowExpr(un, hasTargetPlace && targetPlace.isWholeVar() ? targetPlace.root : "");
+ if (hasTargetPlace && targetPlace.isWholeVar()) borrowChecker_.promoteLoansForHolder(targetPlace.root, 0);
                     if (hasTargetPlace && targetPlace.isWholeVar()) {
                         tracker_.markWholeReinitialized(targetPlace.root);
                     }
@@ -717,12 +735,24 @@ void OwnershipChecker::checkStatement(ASTNode* node) {
     }
 
     if (auto* whileNode = dynamic_cast<WhileASTNode*>(node)) {
+        auto prevLoopReinit = g_loopReinitVars;
+        g_loopReinitVars.clear();
+        for (const auto& _st : whileNode->statements) {
+            if (auto* _asg = dynamic_cast<AssignmentASTNode*>(_st.get())) {
+                if (_asg->op == "=") {
+                    if (auto* _tv = dynamic_cast<VariableASTNode*>(_asg->target.get())) {
+                        g_loopReinitVars.insert(_tv->name);
+                    }
+                }
+            }
+        }
         if (whileNode->condition) checkExprRead(whileNode->condition.get());
         const bool prevLoop = currentInLoop_;
         currentInLoop_ = true;
         tracker_.enterLoop();
         StateSnapshot before = tracker_.snapshot();
         checkBlock(whileNode->statements, true);
+ g_loopReinitVars = std::move(prevLoopReinit);
         StateSnapshot after = tracker_.snapshot();
         tracker_.exitLoop();
         currentInLoop_ = prevLoop;
@@ -795,6 +825,15 @@ void OwnershipChecker::checkExprRead(ASTNode* node) {
         return;
     }
 if (auto* v = dynamic_cast<VariableASTNode*>(node)) {
+        for (const auto& l : borrowChecker_.activeLoans()) {
+            if (l.kind == BorrowKind::Mutable && l.place.root == v->name &&
+                l.place.fields.empty() && l.holderVar != v->name) {
+                diag_.emitBorrowConflict(l.place, "immutable", "mutable", l.line,
+                                         v->span.start.line, v->span.start.column,
+                                         static_cast<uint32_t>(v->name.size()));
+                break;
+            }
+        }
         Place p;
         p.root = v->name;
         validatePlaceRead(p, v->span);
@@ -965,10 +1004,24 @@ if (auto* v = dynamic_cast<VariableASTNode*>(node)) {
  if (!arg) continue;
             checkExprConsume(arg.get(), "passed by value to '" + callName + "'");
         }
- borrowChecker_.expireTemporaryLoans();
+ if (!g_deferTempExpire) borrowChecker_.expireTemporaryLoans();
         return;
     }
 
+    if (auto* sl = dynamic_cast<StructLiteralASTNode*>(node)) {
+        for (const auto& fl : sl->fields) checkExprConsume(fl.value.get(), "moved into struct '" + sl->typeName + "'");
+        return;
+    }
+ if (auto* bin = dynamic_cast<BinaryASTNode*>(node)) {
+        checkExprRead(bin->left.get());
+        checkExprRead(bin->right.get());
+        return;
+    }
+    if (auto* bin = dynamic_cast<BinaryASTNode*>(node)) {
+        checkExprRead(bin->left.get());
+        checkExprRead(bin->right.get());
+        return;
+    }
     if (auto* pr = dynamic_cast<PrintASTNode*>(node)) {
         checkExprRead(pr->expression.get());
         return;

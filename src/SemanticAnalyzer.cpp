@@ -2431,7 +2431,9 @@ void SemanticAnalyzer::visit(AssignmentASTNode& node) {
         ));
     }
 
-    if (!targetTy.isError() && !targetMut) {
+    const bool isDerefAssign = (dynamic_cast<UnaryASTNode*>(node.target.get()) &&
+                              static_cast<UnaryASTNode*>(node.target.get())->op == "*");
+    if (!targetTy.isError() && !targetMut && !(isDerefAssign && targetName.empty())) {
         recordDiagnostic(CodeGenDiag::makeAssignToConst(
             currentFile,
             targetName.empty() ? "target" : targetName,

@@ -40,6 +40,18 @@ public:
 
     void pushScope();
     void popScope();
+ void promoteLoansForHolder(const std::string& holder, size_t targetDepth) {
+        for (auto& l : activeLoans_) {
+            if (l.holderVar == holder && l.scopeDepth > targetDepth) {
+                l.scopeDepth = targetDepth;
+            }
+        }
+    }
+ void bindTemporaryLoansTo(const std::string& holder) {
+        for (auto& l : activeLoans_) {
+            if (l.holderVar.empty()) l.holderVar = holder;
+        }
+    }
  void expireTemporaryLoans() {
         activeLoans_.erase(
             std::remove_if(activeLoans_.begin(), activeLoans_.end(),

@@ -1,0 +1,65 @@
+... 200/1000 OK=13 REJ=187 FA=0 FR=0
+... 400/1000 OK=22 REJ=378 FA=0 FR=0
+... 600/1000 OK=31 REJ=569 FA=0 FR=0
+
+### CRASH (#650)
+stobx runtime panic: null pointer dereference
+Aborted (core dumped)
+Error: Compiled program exited with non-zero status: /tmp/fzh/p649
+
+struct Holder<'a> { s: &'a i64; }
+struct Pair { a: List<i64>; b: i64; }
+own do take(a: List<i64>) -> u64 { return a.len(); }
+own do consumePair(p: Pair) -> i64 { return p.b; }
+read do pick<'a>(a: &'a i64, b: &'a i64) -> &'a i64 { return a; }
+read do pick2<'a, 'b>(a: &'a i64, b: &'b i64) -> &'b i64 { return b; }
+do main() -> i32 {
+ let flag: bool = true;
+ let mut x: i64 = 1;
+ let mut y: i64 = 2;
+ let mut v: List<i64> = List::new();
+ v.push(1);
+ let mut i1: i64 = 0;
+ while (i1 < 2) {
+ if (flag) {
+ pri(take(v));
+ }
+ v = List::new();
+ i1 = i1 + 1;
+ }
+ let h1_2: Holder = Holder { s: &x };
+ let h2_2: Holder = Holder { s: &y };
+ x = 2;
+ pri(*h2_2.s);
+ let e3 = &v[0];
+ if (flag) {
+ pri(v.len());
+ }
+ pri(*e3);
+ let e4 = &v[0];
+ if (flag) {
+ pri(v.len());
+ }
+ pri(*e4);
+ pri(x);
+ pri(y);
+ return 0;
+}
+
+... 800/1000 OK=38 REJ=761 FA=0 FR=0
+... 1000/1000 OK=53 REJ=946 FA=0 FR=0
+
+===== HARD FUZZ SUMMARY =====
+AGREE_OK         53
+AGREE_REJECT     946
+CRASH            1
+
+rustc -> stobx:
+ E0382  -> O001 x81
+ E0382  -> O006 x70
+ E0502  -> O006 x5
+ E0502  -> O101 x262
+ E0502  -> O104 x129
+ E0506  -> O104 x107
+ E0597  -> O006 x7
+ E0597  -> O111 x285
