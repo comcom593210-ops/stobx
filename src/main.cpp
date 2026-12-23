@@ -38,6 +38,8 @@ struct CliOptions {
  bool explainOwnership = false;
  bool strictIntent = false;
     bool autoFixIntent = false;
+    std::string target;
+    std::string outputPath;
 };
 
 bool parseCliArgs(int argc, char* argv[], CliOptions& opts) {
@@ -47,6 +49,10 @@ bool parseCliArgs(int argc, char* argv[], CliOptions& opts) {
             opts.skipCorrectionPrompt = true;
         } else if (arg == "--run") {
             opts.runAfterBuild = true;
+        } else if (arg == "--target" && i + 1 < argc) {
+            opts.target = argv[++i];
+        } else if ((arg == "-o" || arg == "--output") && i + 1 < argc) {
+            opts.outputPath = argv[++i];
         } else if (arg == "--explain") {
  opts.explainOwnership = true;
  } else if (arg == "--fix") {
@@ -65,7 +71,7 @@ bool parseCliArgs(int argc, char* argv[], CliOptions& opts) {
     }
 
     if (opts.inputPath.empty()) {
-        std::cerr << "Usage: ./stobx [--no-fix] [--run] [--explain] [--strict-intent] [--fix] <filename.stobx>\n";
+        std::cerr << "Usage: ./stobx [--no-fix] [--run] [--target linux|windows|android|<triple>] [-o <out>] [--explain] [--strict-intent] [--fix] <filename.stobx>\n";
         return false;
     }
 
@@ -686,7 +692,7 @@ if (ownershipChecker.hasErrors()) {
                 : inputFsPath.parent_path();
         const std::filesystem::path targetLlPath =
             outputDir / (stemName.string() + ".ll");
-        const std::filesystem::path exePath = outputDir / stemName;
+        std::filesystem::path exePath = outputDir / stemName;
 
         std::error_code fsErr;
         if (std::filesystem::exists(exePath, fsErr) &&
@@ -710,6 +716,21 @@ if (ownershipChecker.hasErrors()) {
             std::filesystem::remove(targetLlPath, fsErr);
         }
 
+        std::string resolvedTriple;
+        bool isCrossWindows = false;
+        bool isCrossAndroid = false;
+        if (!opts.target.empty()) {
+            if (opts.target == "linux") resolvedTriple = "x86_64-unknown-linux-gnu";
+            else if (opts.target == "windows" || opts.target == "win") { resolvedTriple = "x86_64-pc-windows-gnu"; isCrossWindows = true; }
+            else if (opts.target == "android" || opts.target == "android-arm64") { resolvedTriple = "aarch64-linux-android24"; isCrossAndroid = true; }
+            else if (opts.target == "android-armv7") { resolvedTriple = "armv7a-linux-androideabi24"; isCrossAndroid = true; }
+            else resolvedTriple = opts.target;
+            setenv("STOBX_TARGET_TRIPLE", resolvedTriple.c_str(), 1);
+            if (!opts.outputPath.empty()) exePath = opts.outputPath;
+            if (isCrossWindows && exePath.extension() != ".exe") exePath += ".exe";
+        } else if (!opts.outputPath.empty()) {
+            exePath = opts.outputPath;
+        }
         CodeGen codegen;
         try {
             codegen.generate(ast.get(), opts.inputPath, sourceCode);
@@ -739,9 +760,29 @@ if (ownershipChecker.hasErrors()) {
             );
         }
 
-        const std::string compileCmd =
-            "clang " + shellEscape(targetLlPath.string()) +
-            " -o " + shellEscape(exePath.string());
+        std::string compileCmd;
+        if (isCrossWindows) {
+            const std::filesystem::path objPath = targetLlPath.string() + ".obj";
+            compileCmd = "llc -filetype=obj -mtriple=" + resolvedTriple + " " +
+                         shellEscape(targetLlPath.string()) + " -o " + shellEscape(objPath.string()) +
+                         " && x86_64-w64-mingw32-gcc " + shellEscape(objPath.string()) +
+                         " -o " + shellEscape(exePath.string());
+        } else if (isCrossAndroid) {
+            const char* ndk = std::getenv("ANDROID_NDK_HOME");
+            if (ndk && *ndk) {
+                const std::string ndkClang = std::string(ndk) + "/toolchains/llvm/prebuilt/linux-x86_64/bin/clang";
+                compileCmd = shellEscape(ndkClang) + " --target=" + resolvedTriple + " " +
+                             shellEscape(targetLlPath.string()) + " -o " + shellEscape(exePath.string());
+            } else {
+                const std::filesystem::path objPath = targetLlPath.string() + ".o";
+                compileCmd = "llc -filetype=obj -mtriple=" + resolvedTriple + " " +
+                             shellEscape(targetLlPath.string()) + " -o " + shellEscape(objPath.string());
+                std::cout << "[android] ANDROID_NDK_HOME not set; built object file: " << objPath.string() << "\n";
+            }
+        } else {
+            compileCmd = "clang " + shellEscape(targetLlPath.string()) +
+                         " -o " + shellEscape(exePath.string());
+        }
         const int compileResult = std::system(compileCmd.c_str());
         if (compileResult < 0) {
             throw std::runtime_error(
@@ -754,7 +795,7 @@ if (ownershipChecker.hasErrors()) {
             );
         }
 
-        if (opts.runAfterBuild) {
+        if (opts.runAfterBuild && !isCrossWindows && !isCrossAndroid) {
             const std::string runCmd = shellEscape(exePath.string());
             const int runResult = std::system(runCmd.c_str());
             if (runResult < 0) {

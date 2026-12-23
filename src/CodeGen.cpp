@@ -1002,7 +1002,11 @@ void CodeGen::configureTarget(const std::string& cpuName) {
     llvm::InitializeAllAsmParsers();
     llvm::InitializeAllAsmPrinters();
 
-    targetTripleStr = llvm::sys::getDefaultTargetTriple();
+    if (const char* _envT = std::getenv("STOBX_TARGET_TRIPLE"); _envT && *_envT) {
+        targetTripleStr = _envT;
+    } else {
+        targetTripleStr = llvm::sys::getDefaultTargetTriple();
+    }
     llvm::Triple targetTriple(targetTripleStr);
 
 #if defined(LLVM_VERSION_MAJOR) && LLVM_VERSION_MAJOR >= 21
