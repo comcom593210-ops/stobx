@@ -1,0 +1,46 @@
+extern do getchar() -> i32;
+extern do rand() -> i32;
+
+unsafe do read_num() -> i64 {
+    let mut n: i64 = 0;
+    let mut got: bool = false;
+    while (true) {
+        let c: i32 = getchar();
+        if (c < 0) {
+            return -1;
+        }
+        if (c == 10 or c == 13) {
+            if (got) {
+                return n;
+            }
+        } else if (c >= 48 and c <= 57) {
+            n = n * 10 + (c - 48) as i64;
+            got = true;
+        }
+    }
+    return n;
+}
+
+unsafe do main() -> i32 {
+    let secret: i64 = (rand() as i64 % 100) + 1;
+    let mut tries: i64 = 0;
+    pri("=== Stobx Guess Game (1..100) ===");
+    while (true) {
+        pri("Enter your guess:");
+        let g: i64 = read_num();
+        if (g < 0) {
+            return 0;
+        }
+        tries = tries + 1;
+        if (g == secret) {
+            pri("WIN! Tries:");
+            pri(tries);
+            return 0;
+        } else if (g < secret) {
+            pri("Too low! Try higher.");
+        } else {
+            pri("Too high! Try lower.");
+        }
+    }
+    return 0;
+}
