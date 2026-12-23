@@ -1,0 +1,3 @@
+pickBoth|1|a:read:i64,b:read:i64|ref:a
+consumePair|4|p:own:Pair|none
+take|4|a:own:List|none

@@ -1,0 +1,66 @@
+own do take(a: List<i64>) -> u64 { return a.len(); }
+struct Holder<'a> { s: &'a i64; }
+do bump(a: &mut i64) -> i64 { *a = *a + 1; return *a; }
+do addTo(a: &mut i64, b: &i64) -> i64 { *a = *a + *b; return *a; }
+struct Pair { a: List<i64>; b: i64; }
+own do consumePair(p: Pair) -> i64 { return p.b; }
+read do pickBoth<'a>(a: &'a i64, b: &'a i64) -> &'a i64 { return a; }
+struct SelfRef<'a> { v: i64; r: &'a i64; }
+do main() -> i32 {
+  let flag: bool = true;
+  let flagF: bool = false;
+  let mut x: i64 = 1;
+  let mut y: i64 = 2;
+  let mut z: i64 = 3;
+  let mut v: List<i64> = List::new();
+  v.push(1);
+  let t: string = "hello world 123";
+  let mut l1: i64 = 9;
+  if (flag) {
+    if (flag) {
+      let mut m2 = &mut l1;
+      let mut m3 = &mut z;
+      let mut sr4: SelfRef = SelfRef { v: 4, r: &x };
+      if (flag) {
+        v[3] = 3;
+      } else {
+        if (t[3] == ' ') { pri(1); } else { pri(0); }
+      }
+    } else {
+      let mut w5: i64 = 0;
+      while (w5 < 1) {
+        pri(v[2]);
+        pri(addTo(&mut z, &x));
+        let mut h6: Holder = Holder { s: &z };
+        v = List::new();
+        v.push(2);
+        w5 = w5 + 1;
+      }
+    }
+    if (y > 5) {
+      v[3] = 2;
+      pri(*r7);
+    }
+    let mut sc8: i64 = 0; let mut sk9: u64 = 0; while (sk9 < len(t)) { if (t[sk9] >= '0' and t[sk9] <= '9') { sc8 = sc8 + 1; } sk9 = sk9 + 1; } pri(sc8);
+  } else {
+    y = 9;
+    let h10: Holder = Holder { s: &l1 };
+    let mut r11 = &v[0];
+  }
+  v[2] = 9;
+  v = List::new();
+  v.push(9);
+  let r12 = &y;
+  if (flagF) {
+    let h13: Holder = Holder { s: &x };
+    let mut sr14: SelfRef = SelfRef { v: 8, r: &l1 };
+    v.push(9);
+    pri(v.len());
+  }
+  let m15 = &mut y;
+  pri(x);
+  pri(y);
+  pri(z);
+  pri(v.len());
+  return 0;
+}

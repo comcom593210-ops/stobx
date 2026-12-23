@@ -1,0 +1,33 @@
+== help
+Error: Unknown option: --help
+== lexer files
+./src/Lexer.cpp
+./src/LexerDiag.h
+./src/LexerDiag.cpp
+./src/Lexer.h
+./test_lexer
+== keyword table
+./src/Lexer.cpp-808-}
+./src/Lexer.cpp-809-
+./src/Lexer.cpp-810-TokenType Lexer::resolveKeyword(std::string_view lexeme) noexcept {
+./src/Lexer.cpp-811-    if (lexeme == "read") return TokenType::READ;
+./src/Lexer.cpp:812:    if (lexeme == "edit") return TokenType::EDIT;
+./src/Lexer.cpp-813-    if (lexeme == "own") return TokenType::OWN;
+./src/Lexer.cpp-814-    if (lexeme == "auto") return TokenType::AUTO;
+./src/Lexer.cpp-815-    if (lexeme == "task") return TokenType::TASK;
+./src/Lexer.cpp-816-    if (lexeme == "raw") return TokenType::RAW;
+== stdlib files
+== real examples
+--- trait
+--- impl
+--- enum
+--- spawn
+--- extern
+--- Rc
+--- Cell
+--- Option
+--- match
+--- for (
+--- import
+--- drop
+--- |

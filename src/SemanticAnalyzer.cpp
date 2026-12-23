@@ -246,7 +246,7 @@ bool SemanticAnalyzer::declareSymbol(const std::string& name, SymbolInfo info, c
         : name;
 
     auto& top = scopes.back();
-    if (top.count(key) != 0) {
+    if (top.count(key) != 0 && scopes.size() == 1) {
         recordDiagnostic(CodeGenDiag::makeStageDiagnostic(
             "C013",
             "semantic",

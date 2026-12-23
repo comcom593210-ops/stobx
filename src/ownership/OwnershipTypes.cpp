@@ -138,6 +138,7 @@ OwnershipTrait TypeOwnershipRegistry::classifyImpl(const std::string& typeName,
     visiting.insert(resolved);
     OwnershipTrait result = OwnershipTrait::Copy;
     for (const auto& field : comp->fields) {
+ if (field.pointerDepth > 0) result = OwnershipTrait::Move;
         const OwnershipTrait ft = classifyImpl(
             field.typeName,
             field.pointerDepth,

@@ -1597,14 +1597,14 @@ bool CodeGen::declareVariable(const std::string& name, VarBinding binding, const
     }
     const std::string key = (scopes.size() == 1 && !globalKey.empty()) ? globalKey : name;
     auto& top = scopes.back();
-    if (top.count(key) != 0) {
+    if (top.count(key) != 0 && scopes.size() == 1) {
         reportErrorAt("C013", "Duplicate declaration of '" + name + "' in the same scope", currentSpan);
         return false;
     }
     if (binding.pointer) {
         invalidateDecayedArrayEntry(binding.pointer);
     }
-    top.emplace(key, std::move(binding));
+    top[key] = std::move(binding);
     return true;
 }
 
@@ -4268,6 +4268,19 @@ llvm::Value* CodeGen::generateAddressOfExpression(ASTNode* expr, TypeInfo* outTy
                 if (baseVal) builder->CreateStore(baseVal, tmp);
                 listPtr = tmp;
             }
+            llvm::Value* lenPtrA = builder->CreateStructGEP(listStructTy, listPtr, 1, "list.addr.len.ptr");
+            llvm::Value* lenValA = builder->CreateLoad(getInt64Type(), lenPtrA, "list.addr.len");
+            llvm::Value* idx64A = (idxVal->getType() == getInt64Type())
+                ? idxVal : builder->CreateIntCast(idxVal, getInt64Type(), true, "list.addr.i64");
+            llvm::Value* negA = builder->CreateICmpSLT(idx64A, llvm::ConstantInt::get(getInt64Type(), 0), "list.addr.neg");
+            llvm::Value* oobA = builder->CreateICmpSGE(idx64A, lenValA, "list.addr.oob");
+            llvm::Value* badA = builder->CreateOr(negA, oobA, "list.addr.bad");
+            llvm::BasicBlock* laFail = llvm::BasicBlock::Create(context, "list.addr.fail", currentFunction);
+            llvm::BasicBlock* laOk = llvm::BasicBlock::Create(context, "list.addr.ok", currentFunction);
+            builder->CreateCondBr(badA, laFail, laOk);
+            builder->SetInsertPoint(laFail);
+            emitRuntimePanicTrap("list index out of bounds", "list.addr");
+            builder->SetInsertPoint(laOk);
             llvm::Value* dataPtrField = builder->CreateStructGEP(listStructTy, listPtr, 0, "list.data.ptr");
             llvm::Value* dataPtr = builder->CreateLoad(getPtrType(), dataPtrField, "list.data");
             TypeInfo elemTy = *baseTy.elementType;
@@ -5490,6 +5503,15 @@ void CodeGen::visit(FunctionCallASTNode& node) {
         llvm::PHINode* strLen = builder->CreatePHI(sizeTy, 2, "slice.totallen");
         strLen->addIncoming(zeroLen, nullBB);
         strLen->addIncoming(realLen, nonNullBB);
+        llvm::Value* sGtE = builder->CreateICmpUGT(startVal, endVal, "slice.sgte");
+        llvm::Value* eGtL = builder->CreateICmpUGT(endVal, strLen, "slice.egtl");
+        llvm::Value* badSlice = builder->CreateOr(sGtE, eGtL, "slice.bad");
+        llvm::BasicBlock* slFail = llvm::BasicBlock::Create(context, "slice.fail", currentFunction);
+        llvm::BasicBlock* slOk = llvm::BasicBlock::Create(context, "slice.ok", currentFunction);
+        builder->CreateCondBr(badSlice, slFail, slOk);
+        builder->SetInsertPoint(slFail);
+        emitRuntimePanicTrap("string slice out of bounds", "str.slice");
+        builder->SetInsertPoint(slOk);
 
         llvm::Value* clampedEnd = builder->CreateSelect(builder->CreateICmpUGT(endVal, strLen), strLen, endVal, "slice.end");
         llvm::Value* clampedStart = builder->CreateSelect(builder->CreateICmpUGT(startVal, clampedEnd), clampedEnd, startVal, "slice.start");
@@ -6213,6 +6235,15 @@ void CodeGen::visit(PrintASTNode& node) {
             lastValueIsLValue = false;
             lastValueIsMutable = false;
             return;
+        }
+        if (exprTy.pointerDepth == 1 && raw && raw->getType()->isPointerTy() &&
+            (exprTy.name == "i64" || exprTy.name == "i32" || exprTy.name == "u64" || exprTy.name == "u32" ||
+             exprTy.name == "f64" || exprTy.name == "f32" || exprTy.name == "bool" || exprTy.name == "isize" || exprTy.name == "usize")) {
+            TypeInfo derefTy = exprTy.derefOnce();
+            if (llvm::Type* dt = resolveLLVMType(derefTy)) {
+                raw = builder->CreateLoad(dt, raw, "pri.deref");
+                exprTy = derefTy;
+            }
         }
         emitPrintValue(raw, exprTy);
         emitFreeIfTempString(raw);

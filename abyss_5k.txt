@@ -1,0 +1,298 @@
+FEATURES:
+  ON  holder     
+  ON  pick       
+  ON  mutparam   
+  ON  reborrow   
+  ON  elemref    
+  ON  pair       
+  ON  copyref    
+  ON  cmp        
+  ON  loopctl    
+  OFF vclear     stobx: /tmp/abyss/probe_vclear.stobx:10:3: [C003] call to undeclared function 'clear'
+  OFF vinsert    stobx: /tmp/abyss/probe_vinsert.stobx:10:3: [C003] call to undeclared function 'insert'
+  OFF vremove    stobx: /tmp/abyss/probe_vremove.stobx:10:7: [C003] call to undeclared function 'remove'
+  ON  vidx       
+  ON  str        
+  ON  selfref    
+
+Running 5000 programs, seed=4242, workers=2
+... 500/5000 OK=164 REJ=225 PAN=74 FA=0 FR=0 CR=0 OM=0 PM=0
+... 1000/5000 OK=336 REJ=453 PAN=156 FA=0 FR=0 CR=0 OM=0 PM=0
+... 1500/5000 OK=510 REJ=678 PAN=229 FA=0 FR=0 CR=0 OM=0 PM=0
+... 2000/5000 OK=674 REJ=904 PAN=304 FA=0 FR=2 CR=0 OM=0 PM=0
+... 2500/5000 OK=870 REJ=1119 PAN=363 FA=0 FR=3 CR=0 OM=0 PM=0
+... 3000/5000 OK=1049 REJ=1339 PAN=432 FA=0 FR=5 CR=0 OM=0 PM=0
+... 3500/5000 OK=1226 REJ=1560 PAN=497 FA=0 FR=7 CR=0 OM=0 PM=0
+... 4000/5000 OK=1385 REJ=1781 PAN=578 FA=0 FR=10 CR=0 OM=0 PM=0
+... 4500/5000 OK=1551 REJ=1995 PAN=661 FA=0 FR=14 CR=0 OM=0 PM=0
+... 5000/5000 OK=1715 REJ=2208 PAN=745 FA=0 FR=16 CR=0 OM=0 PM=0
+
+===== ABYSS SUMMARY =====
+AGREE_OK         1715
+AGREE_PANIC      745
+AGREE_REJECT     2208
+FALSE_REJECT     16
+GEN_BUG          316
+
+label x category:
+  GEN  AGREE_OK       1039
+  GEN  AGREE_PANIC    408
+  GEN  AGREE_REJECT   1294
+  GEN  FALSE_REJECT   7
+  MUT  AGREE_OK       676
+  MUT  AGREE_PANIC    337
+  MUT  AGREE_REJECT   914
+  MUT  FALSE_REJECT   9
+  MUT  GEN_BUG        316
+
+rustc -> stobx (agreed rejects):
+  E0382  -> O001  x207
+  E0382  -> O002  x2
+  E0382  -> O003  x147
+  E0382  -> O006  x236
+  E0382  -> O101  x2
+  E0382  -> O102  x1
+  E0382  -> O104  x1
+  E0382  -> O106  x90
+  E0382  -> O108  x1
+  E0499  -> O006  x1
+  E0499  -> O101  x69
+  E0499  -> O108  x5
+  E0499  -> O111  x1
+  E0502  -> C007  x1
+  E0502  -> O001  x4
+  E0502  -> O003  x3
+  E0502  -> O006  x5
+  E0502  -> O101  x566
+  E0502  -> O104  x38
+  E0502  -> O106  x2
+  E0502  -> O108  x386
+  E0502  -> O111  x4
+  E0503  -> O006  x2
+  E0503  -> O101  x53
+  E0505  -> O102  x36
+  E0506  -> O001  x1
+  E0506  -> O006  x2
+  E0506  -> O101  x1
+  E0506  -> O104  x287
+  E0506  -> O111  x4
+  E0594  -> O003  x1
+  E0594  -> O104  x2
+  E0597  -> O111  x47
+
+per-op coverage:
+  let_ref     3840    1246 /  1787 /  557 / 250
+  if          3016     818 /  1612 /  398 / 188
+  let_mref    2945     880 /  1521 /  366 / 178
+  assign      2839     882 /  1388 /  390 / 179
+  reinit      2631     733 /  1382 /  351 / 165
+  call_mut    2594     714 /  1419 /  305 / 156
+  use_ref     2567     720 /  1380 /  288 / 179
+  while       2505     656 /  1370 /  337 / 142
+  s_slice     2241     705 /  1061 /  341 / 134
+  sr_new      2216     685 /  1072 /  322 / 137
+  pick        2206     678 /  1074 /  310 / 144
+  holder      2196     686 /  1074 /  295 / 141
+  take        2183     547 /  1269 /  221 / 146
+  vread       2017     478 /   922 /  480 / 137
+  push        1992     676 /   909 /  275 / 132
+  let_int     1821     603 /   842 /  257 / 119
+  print       1783     568 /   872 /  250 / 93
+  exit        1777     550 /   844 /  271 / 112
+  s_idx       1769     540 /   829 /  291 / 109
+  pair_new    1765     596 /   796 /  260 / 113
+  vwrite      1607     345 /   748 /  408 / 106
+  s_len       1321     418 /   643 /  183 / 77
+  s_count     1236     384 /   587 /  177 / 88
+  len         1183     404 /   536 /  168 / 75
+  reassign    1157     330 /   605 /  130 / 92
+  copyref     1013     272 /   596 /   88 / 57
+  sr_op        861     248 /   457 /  101 / 55
+  reborrow     723     140 /   484 /   58 / 41
+  pair_op      439     143 /   215 /   52 / 29
+  escape       332      69 /   212 /   25 / 26
+  holder_use   326      76 /   189 /   46 / 15
+
+##### GEN_BUG  (program #0, reduced in 0 checks, saved abyss_findings/GEN_BUG_0.stobx/.rs)
+error[E0425]: cannot find value `p17` in this scope
+do main() -> i32 {
+  let flag: bool = true;
+  let flagF: bool = false;
+  let mut x: i64 = 1;
+  let mut y: i64 = 2;
+  let mut z: i64 = 3;
+  let mut v: List<i64> = List::new();
+  v.push(1);
+  let t: string = "hello world 123";
+  let mut l1: i64 = 3;
+  z = 3;
+  x = 4;
+  pri(len(slice(t, 4, 5)));
+  y = 4;
+  if (flagF) {
+    return 0;
+  }
+  let mut w2: i64 = 0;
+  while (w2 < 1) {
+    let r3 = &z;
+    let mut w4: i64 = 0;
+    while (w4 < 1) {
+      let mut w5: i64 = 0;
+      while (w5 < 2) {
+        if (t[2] == ' ') { pri(1); } else { pri(0); }
+        let mut sr6: SelfRef = SelfRef { v: 5, r: &y };
+        let r7 = &x;
+        let m8 = &mut x;
+        w5 = w5 + 1;
+      }
+      pri(take(v));
+      w4 = w4 + 1;
+    }
+    if (z > 7) {
+      if (flagF) {
+        v = List::new();
+        v.push(8);
+        let m9 = &mut l1;
+      } else {
+        let mut m10 = &mut x;
+        pri(*r3);
+        let r11 = &v[0];
+      }
+      v.push(8);
+      pri(v[0]);
+      v.push(6);
+    } else {
+      pri(*r3);
+      v = List::new();
+      v.push(3);
+      if (t[4] == ' ') { pri(1); } else { pri(0); }
+    }
+    let mut w12: i64 = 0;
+    while (w12 < 2) {
+      p17[3] = 8;
+      let mut m13 = &mut l1;
+      let q14 = &mut *m13;
+      w12 = w12 + 1;
+    }
+    w2 = w2 + 1;
+  }
+  let r15 = &l1;
+  let p16 = pickBoth(r15, &l1);
+  if (flag) {
+    let mut p17 = pickBoth(p16, &z);
+    pri(y);
+    pri(*r15);
+  }
+  let mut m18 = &mut l1;
+  y = 9;
+  let mut m19 = &mut y;
+  pri(x);
+  pri(y);
+  pri(z);
+  pri(v.len());
+  return 0;
+}
+
+
+##### GEN_BUG  (program #1, reduced in 0 checks, saved abyss_findings/GEN_BUG_1.stobx/.rs)
+error[E0425]: cannot find value `r7` in this scope
+do main() -> i32 {
+  let flag: bool = true;
+  let flagF: bool = false;
+  let mut x: i64 = 1;
+  let mut y: i64 = 2;
+  let mut z: i64 = 3;
+  let mut v: List<i64> = List::new();
+  v.push(1);
+  let t: string = "hello world 123";
+  let mut l1: i64 = 9;
+  if (flag) {
+    if (flag) {
+      let mut m2 = &mut l1;
+      let mut m3 = &mut z;
+      let mut sr4: SelfRef = SelfRef { v: 4, r: &x };
+      if (flag) {
+        v[3] = 3;
+      } else {
+        if (t[3] == ' ') { pri(1); } else { pri(0); }
+      }
+    } else {
+      let mut w5: i64 = 0;
+      while (w5 < 1) {
+        pri(v[2]);
+        pri(addTo(&mut z, &x));
+        let mut h6: Holder = Holder { s: &z };
+        v = List::new();
+        v.push(2);
+        w5 = w5 + 1;
+      }
+    }
+    if (y > 5) {
+      v[3] = 2;
+      pri(*r7);
+    }
+    let mut sc8: i64 = 0; let mut sk9: u64 = 0; while (sk9 < len(t)) { if (t[sk9] >= '0' and t[sk9] <= '9') { sc8 = sc8 + 1; } sk9 = sk9 + 1; } pri(sc8);
+  } else {
+    y = 9;
+    let h10: Holder = Holder { s: &l1 };
+    let mut r11 = &v[0];
+  }
+  v[2] = 9;
+  v = List::new();
+  v.push(9);
+  let r12 = &y;
+  if (flagF) {
+    let h13: Holder = Holder { s: &x };
+    let mut sr14: SelfRef = SelfRef { v: 8, r: &l1 };
+    v.push(9);
+    pri(v.len());
+  }
+  let m15 = &mut y;
+  pri(x);
+  pri(y);
+  pri(z);
+  pri(v.len());
+  return 0;
+}
+
+
+##### FALSE_REJECT  (program #1817, reduced in 53 checks, saved abyss_findings/FALSE_REJECT_1817.stobx/.rs)
+/tmp/abyss/t5055.stobx:17:29: error[O101]: cannot borrow 'x' as immutable because it is already borrowed as mutable
+do main() -> i32 {
+  let flag: bool = true;
+  let mut x: i64 = 1;
+  let mut y: i64 = 2;
+  let mut m1 = &mut x;
+  let mut w2: i64 = 0;
+  while (w2 < 1) {
+    if (flag) {
+      let p3 = pickBoth(&y, &x);
+    } else {
+      let q5 = &*m1;
+    }
+    m1 = &mut x;
+    w2 = w2 + 1;
+  }
+  return 0;
+}
+
+
+##### FALSE_REJECT  (program #1980, reduced in 57 checks, saved abyss_findings/FALSE_REJECT_1980.stobx/.rs)
+/tmp/abyss/t5113.stobx:13:16: error[O101]: cannot borrow 'l5' as immutable because it is already borrowed as mutable
+do main() -> i32 {
+  let mut x: i64 = 1;
+  let mut l5: i64 = 9;
+  let mut m6 = &mut l5;
+  let mut r8 = &l5;
+  if (x > 2) {
+    m6 = &mut x;
+    let mut q9 = &mut *m6;
+  }
+  return 0;
+}
+
+
+rustc-accepted programs: 2476/5000  generator bugs: 316
+FATAL (false accepts / crashes / output mismatches): 0
+WARN  (false rejects / panics not reproduced / other): 16
+VERDICT: CLEAN

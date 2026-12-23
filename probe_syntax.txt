@@ -1,0 +1,132 @@
+
+[closure]
+ no    rust-style |a| typed         Error[P004]: unexpected token in after expression statement (https://stobx.dev/errors/P004)
+ YES   rust-style |a| short         
+ no    do-lambda                    Error[P004]: Expected expression (https://stobx.dev/errors/P004)
+ no    fn-lambda                    Error[P004]: Expected expression (https://stobx.dev/errors/P004)
+ no    capture by ref               Error[P004]: unexpected token in after expression statement (https://stobx.dev/errors/P004)
+ no    move closure                 Error[P004]: unexpected token in after variable declaration (https://stobx.dev/errors/P004)
+
+[enum]
+ no    tuple variants (comma)       Error[P003]: expected '}' to close enum declaration (https://stobx.dev/errors/P003)
+ no    tuple variants (semicolon)   Error[P003]: expected '}' to close enum declaration (https://stobx.dev/errors/P003)
+ YES   unit-only enum               
+ YES   match on int                 
+ YES   match with ()                
+ no    if let                       Error[P004]: Expected '(' (https://stobx.dev/errors/P004)
+
+[option]
+ no    Option Some/None match       Error[P004]: expected '=>' after match pattern (https://stobx.dev/errors/P004)
+ no    Option::Some                 /tmp/tmpru65kk51.stobx:3:1: [C006] unknown type 'Option'
+ no    unwrap                       /tmp/tmpebz2l8zt.stobx:3:1: [C006] unknown type 'Option'
+ no    Result Ok/Err                Error[P004]: expected '=>' after match pattern (https://stobx.dev/errors/P004)
+
+[generic]
+ YES   generic fn                   
+ no    generic fn read              /tmp/tmpcwauew9q.stobx:1:31: error[C005]: Cannot implicitly convert '*i64' to 'i64'; use explicit 'a
+ no    generic struct               /tmp/tmpdejl39_1.stobx:1:1: [C006] unknown type 'T'
+ no    bounded generic              /tmp/tmp8zm6ew3s.stobx:3:11: error[T002]: the trait bound 'i32: Copy' is not satisfied in call to 'i
+
+[trait]
+ no    trait + impl                 Error[P002]: expected ')' after function parameters (https://stobx.dev/errors/P002)
+ no    inherent impl                Error[P002]: expected ')' after function parameters (https://stobx.dev/errors/P002)
+ no    impl with read self          Error[P004]: expected parameter name (https://stobx.dev/errors/P004)
+ no    dyn object                   Error[P002]: expected ')' after function parameters (https://stobx.dev/errors/P002)
+
+[iter]
+ no    for in list                  Error[P004]: Expected '(' (https://stobx.dev/errors/P004)
+ no    for in &list                 Error[P004]: Expected '(' (https://stobx.dev/errors/P004)
+ no    for range                    Error[P004]: Expected '(' (https://stobx.dev/errors/P004)
+ YES   for C-style                  
+ no    v.iter()                     Error[P004]: Expected '(' (https://stobx.dev/errors/P004)
+ YES   loop + break                 
+
+[shared]
+ no    Rc::new                      /tmp/tmpx4hxaye2.stobx:3:9: [C003] call to undeclared function 'new'
+ no    Rc .clone()                  /tmp/tmpfeni0gza.stobx:3:9: [C003] call to undeclared function 'new'
+ no    Arc::new                     /tmp/tmpoexub_8h.stobx:3:9: [C003] call to undeclared function 'new'
+ no    Rc<List>                     /tmp/tmpz_8q6fej.stobx:3:1: [C006] unknown type 'Rc'
+
+[interior]
+ no    Cell                         /tmp/tmpqma_phd9.stobx:3:9: [C003] call to undeclared function 'new'
+ no    RefCell borrow_mut           Error[P004]: Expected expression (https://stobx.dev/errors/P004)
+ no    Mutex                        Error[P004]: Expected expression (https://stobx.dev/errors/P004)
+
+[drop]
+ no    impl Drop                    Error[P002]: expected ')' after function parameters (https://stobx.dev/errors/P002)
+ no    destructor keyword           Error[P004]: unexpected token in after expression statement (https://stobx.dev/errors/P004)
+ no    explicit drop()              /tmp/tmpa1apae56.stobx:3:37: [C003] call to undeclared function 'drop'
+ no    bare block scope             Error[P004]: Expected expression (https://stobx.dev/errors/P004)
+
+[raw]
+ YES   unsafe block                 
+ YES   raw ptr type *i64            
+ no    *mut / *const                Error[P004]: Expected a valid type (https://stobx.dev/errors/P004)
+ no    cast to ptr                  Error[P004]: Expected a valid type (https://stobx.dev/errors/P004)
+ no    alloc / free                 /tmp/tmpbrrpdb8w.stobx:3:9: [C003] call to undeclared function 'alloc'
+ no    malloc                       /tmp/tmpcrc87px_.stobx:3:9: [C003] call to undeclared function 'malloc'
+
+[ffi]
+ YES*  extern decl                  /tmp/tmp06t3g0zx.stobx:3:5: error[O109]: call to extern function 'abs' is unsafe and requires an 'un
+ YES*  extern C                     /tmp/tmpvy4s7lk7.stobx:3:5: error[O109]: call to extern function 'abs' is unsafe and requires an 'un
+ no    extern block                 Error[P004]: expected function name after 'do' (https://stobx.dev/errors/P004)
+
+[thread]
+ no    spawn closure                /tmp/tmpn0a0pihd.stobx:3:15: [C009] not all control paths return a value in function '__closure_0'
+ no    thread::spawn                /tmp/tmp_ncjertf.stobx:3:23: [C009] not all control paths return a value in function '__closure_0'
+ no    spawn do-lambda              Error[P004]: Expected expression (https://stobx.dev/errors/P004)
+ no    channel                      Error[P004]: expected variable name after declaration keyword (https://stobx.dev/errors/P004)
+ no    task keyword                 Error[P004]: expected 'do' after intent keyword(s) (https://stobx.dev/errors/P004)
+
+[async]
+ YES   async do                     
+ no    await                        Error[P004]: Expected field name after '.' (https://stobx.dev/errors/P004)
+
+[module]
+ no    mod block                    Error[P004]: unexpected token in after expression statement (https://stobx.dev/errors/P004)
+ no    namespace                    Error[P004]: unexpected token in after expression statement (https://stobx.dev/errors/P004)
+ no    import                       /tmp/tmppc_p1lys.stobx:1:1: error[C001]: Undefined module 'math' in import
+ no    use                          Error[P004]: unexpected token in after expression statement (https://stobx.dev/errors/P004)
+
+[macro]
+ YES   known macro                  
+ YES   comptime                     
+
+[lib]
+ YES   list.pop                     
+ no    list.get                     /tmp/tmpaybhzkmy.stobx:3:52: [C003] call to undeclared function 'get'
+ no    list.clear                   /tmp/tmpavqb4dcx.stobx:3:48: [C003] call to undeclared function 'clear'
+ no    list.insert/remove           /tmp/tmpz5p_e6wv.stobx:3:48: [C003] call to undeclared function 'insert'
+ no    list.contains                /tmp/tmp7cxphfd5.stobx:3:52: [C003] call to undeclared function 'contains'
+ no    list.sort                    /tmp/tmp45m2zg_i.stobx:3:59: [C003] call to undeclared function 'sort'
+ no    list.extend                  /tmp/tmpkpc3mtqa.stobx:3:84: [C003] call to undeclared function 'extend'
+ no    Map<string,i64>              /tmp/tmp80s_xfqq.stobx:3:5: [C006] unknown type 'Map'
+ no    HashMap                      /tmp/tmpnbc32vog.stobx:3:5: [C006] unknown type 'HashMap'
+ no    Set                          /tmp/tmpem6cg3qf.stobx:3:5: [C006] unknown type 'Set'
+ YES   string +                     
+ no    string concat()              /tmp/tmpqj550m2_.stobx:3:17: [C003] call to undeclared function 'concat'
+ no    string.len()                 /tmp/tmpk8l_z20y.stobx:3:27: [C003] call to undeclared function 'len'
+ no    string find                  /tmp/tmpgn7q1do9.stobx:3:27: [C003] call to undeclared function 'find'
+ no    string split                 /tmp/tmpp7acrhro.stobx:3:32: [C003] call to undeclared function 'split'
+ no    toInt                        /tmp/tmpe5lofkkt.stobx:3:27: [C003] call to undeclared function 'toInt'
+ no    file read                    /tmp/tmp1__fj9f2.stobx:3:9: [C003] call to undeclared function 'readFile'
+
+summary (supported spellings per group):
+ closure    1/6
+ enum       3/6
+ option     0/4
+ generic    1/4
+ trait      0/4
+ iter       2/6
+ shared     0/4
+ interior   0/3
+ drop       0/4
+ raw        2/6
+ ffi        2/3
+ thread     0/5
+ async      1/2
+ module     0/4
+ macro      2/2
+ lib        2/17
+
+YES = compiled and ran; YES* = parsed, rejected by the safety checker (syntax exists); no = not this spelling

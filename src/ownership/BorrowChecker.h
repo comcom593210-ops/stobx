@@ -47,9 +47,21 @@ public:
             }
         }
     }
- void bindTemporaryLoansTo(const std::string& holder) {
+ void inheritLoansFromHolder(const std::string& fromHolder, const std::string& toHolder, uint32_t overrideLine = 0) {
+        size_t n = activeLoans_.size();
+        for (size_t i = 0; i < n; ++i) {
+            if (activeLoans_[i].holderVar == fromHolder) {
+                Loan copy = activeLoans_[i];
+                copy.id = nextLoanId_++;
+                copy.holderVar = toHolder;
+ if (overrideLine > 0) copy.line = overrideLine;
+                activeLoans_.push_back(copy);
+            }
+        }
+    }
+    void bindTemporaryLoansTo(const std::string& holder) {
         for (auto& l : activeLoans_) {
-            if (l.holderVar.empty()) l.holderVar = holder;
+            if (l.holderVar.empty()) { l.holderVar = holder; holderToLoan_[holder] = l.id; }
         }
     }
  void expireTemporaryLoans() {

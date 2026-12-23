@@ -1,29 +1,17 @@
 Probing ops (valid variants) on both sides...
-ACTIVE ops (5): loop_carried, two_phase, getb, break_move, early_return
-DISABLED nll_branch: stobx unsupported: /dev/shm/fzh/probe_nll_branch.stobx:14:3: warning[W006]: Storing local stack address into pointer 'r1'
-DISABLED holder_escape: stobx unsupported: sh: 1: /dev/shm/fzh/probe_holder_escape: Permission denied
-DISABLED reborrow_chain: stobx unsupported: /dev/shm/fzh/probe_reborrow_chain.stobx:14:3: warning[W006]: Storing local stack address into pointer 'r1'
-DISABLED shared_from_mut: stobx unsupported: /dev/shm/fzh/probe_shared_from_mut.stobx:14:3: warning[W006]: Storing local stack address into pointer 'm1'
-DISABLED field_disjoint: stobx unsupported: /dev/shm/fzh/probe_field_disjoint.stobx:16:3: warning[W006]: Storing local stack address into pointer 'ra1'
-DISABLED partial_reinit: stobx unsupported: sh: 1: /dev/shm/fzh/probe_partial_reinit: Permission denied
-DISABLED addto: stobx unsupported: sh: 1: /dev/shm/fzh/probe_addto: Permission denied
-DISABLED loop_move_reinit: stobx unsupported: sh: 1: /dev/shm/fzh/probe_loop_move_reinit: Permission denied
-DISABLED shadow_alias: stobx unsupported: /dev/shm/fzh/probe_shadow_alias.stobx:16:3: [C013] duplicate declaration of 'r1' in the same scope
-DISABLED pick_chain: stobx unsupported: sh: 1: /dev/shm/fzh/probe_pick_chain: Permission denied
-DISABLED cond_move_pair: stobx unsupported: sh: 1: /dev/shm/fzh/probe_cond_move_pair: Permission denied
-DISABLED mutref_reborrow_call: stobx unsupported: /dev/shm/fzh/probe_mutref_reborrow_call.stobx:15:3: warning[W006]: Storing local stack address into pointer 'm
-DISABLED scoped_ok: stobx unsupported: sh: 1: /dev/shm/fzh/probe_scoped_ok: Permission denied
+ACTIVE ops (17): nll_branch, loop_carried, holder_escape, reborrow_chain, shared_from_mut, two_phase, field_disjoint, partial_reinit, getb, addto, loop_move_reinit, break_move, pick_chain, cond_move_pair, mutref_reborrow_call, scoped_ok, early_return
+DISABLED shadow_alias: stobx unsupported: /tmp/fzh/probe_shadow_alias.stobx:16:3: [C013] duplicate declaration of 'r1' in the same scope
 
 Running 5000 programs, seed=31337
 
-### GEN_BUG (#1) BUG+MUT ops=['getb', 'loop_carried']
+### GEN_BUG (#1) BUG+MUT ops=['getb', 'holder_escape']
 error[E0425]: cannot find value `rb1` in this scope
-  --> /dev/shm/fzh/p0.rs:17:19
+  --> /tmp/fzh/p0.rs:17:19
    |
 17 |   println!("{}", *rb1);
    |                   ^^^ not found in this scope
 
-error: aborting due to 1 previo
+error: aborting due to 1 previous e
 struct Holder<'a> { s: &'a i64; }
 struct Pair { a: List<i64>; b: i64; }
 own do take(a: List<i64>) -> u64 { return a.len(); }
@@ -43,61 +31,108 @@ do main() -> i32 {
   let rb1 = getB(&pp1);
   pp1.b = 7;
   pri(pp1.b);
+  let mut h2: Holder = Holder { s: &x };
+  if (flag) {
+  let inn2: i64 = 8;
+  h2 = Holder { s: &inn2 };
+  }
+  pri(*h2.s);
+  pri(x);
+  pri(y);
+  pri(z);
+  pri(v.len());
+  return 0;
+}
+
+
+### GEN_BUG (#10) CLEAN+MUT ops=['field_disjoint', 'early_return']
+error[E0425]: cannot find value `rb1` in this scope
+  --> /tmp/fzh/p9.rs:18:4
+   |
+18 |   *rb1 = 9;
+   |    ^^^ not found in this scope
+   |
+help: a local variable with a similar name exists
+   |
+18 -
+struct Holder<'a> { s: &'a i64; }
+struct Pair { a: List<i64>; b: i64; }
+own do take(a: List<i64>) -> u64 { return a.len(); }
+own do consumePair(p: Pair) -> i64 { return p.b; }
+read do pickBoth<'a>(a: &'a i64, b: &'a i64) -> &'a i64 { return a; }
+do main() -> i32 {
+  let flag: bool = true;
+  let flagF: bool = false;
+  let mut x: i64 = 1;
+  let mut y: i64 = 2;
+  let mut z: i64 = 3;
+  let mut v: List<i64> = List::new();
+  v.push(1);
+  let mut pp1: Pair = Pair { a: List::new(), b: 9 };
+  pp1.a.push(1);
+  let ra1 = &pp1.a;
+  *rb1 = 9;
+  let rb1 = &mut pp1.b;
+  pri((*ra1).len());
+  pri(*rb1);
+  if (flagF) {
+  pri(take(v));
+  return 0;
+  }
+  pri(v.len());
+  pri(x);
+  pri(y);
+  pri(z);
+  pri(v.len());
+  return 0;
+}
+
+... 500/5000 OK=220 REJ=259 FA=0 FR=0 CR=0 OM=0
+... 1000/5000 OK=434 REJ=531 FA=0 FR=0 CR=0 OM=0
+
+### CRASH (#1351) CLEAN+MUT ops=['field_disjoint', 'loop_carried', 'cond_move_pair', 'two_phase']
+/tmp/fzh/p1350.stobx:16:3: warning[W006]: Storing local stack address into pointer 'ra1'
+    |   let ra1 = &pp1.a;
+    |   ^^^^^^^^^^^^^^^^^
+/tmp/fzh/p1350.stobx:17:3: warning[W006]: Storing local sta
+struct Holder<'a> { s: &'a i64; }
+struct Pair { a: List<i64>; b: i64; }
+own do take(a: List<i64>) -> u64 { return a.len(); }
+own do consumePair(p: Pair) -> i64 { return p.b; }
+read do pickBoth<'a>(a: &'a i64, b: &'a i64) -> &'a i64 { return a; }
+do main() -> i32 {
+  let flag: bool = true;
+  let flagF: bool = false;
+  let mut x: i64 = 1;
+  let mut y: i64 = 2;
+  let mut z: i64 = 3;
+  let mut v: List<i64> = List::new();
+  v.push(1);
+  let mut pp1: Pair = Pair { a: List::new(), b: 7 };
+  pp1.a.push(1);
+  let ra1 = &pp1.a;
+  let rb1 = &mut pp1.b;
+  *rb1 = 6;
+  pri((*ra1).len());
+  pri(*rb1);
   let mut c2 = &x;
   let mut i2: i64 = 0;
   while (i2 < 2) {
-  x = 8;
   pri(*c2);
+  x = 9;
   c2 = &y;
   i2 = i2 + 1;
   }
   pri(*c2);
-  pri(x);
-  pri(y);
-  pri(z);
-  pri(v.len());
-  return 0;
-}
-
-
-### FALSE_REJECT (#6) CLEAN ops=['getb', 'early_return', 'loop_carried', 'two_phase']
-/dev/shm/fzh/p5.stobx:6:44: error[O105]: cannot return reference to local variable 'p.b'
-   | read do getB<'a>(p: &'a Pair) -> &'a i64 { return &p.b; }
-   |                                            
-struct Holder<'a> { s: &'a i64; }
-struct Pair { a: List<i64>; b: i64; }
-own do take(a: List<i64>) -> u64 { return a.len(); }
-own do consumePair(p: Pair) -> i64 { return p.b; }
-read do pickBoth<'a>(a: &'a i64, b: &'a i64) -> &'a i64 { return a; }
-read do getB<'a>(p: &'a Pair) -> &'a i64 { return &p.b; }
-do main() -> i32 {
-  let flag: bool = true;
-  let flagF: bool = false;
-  let mut x: i64 = 1;
-  let mut y: i64 = 2;
-  let mut z: i64 = 3;
-  let mut v: List<i64> = List::new();
-  v.push(1);
-  let mut pp1: Pair = Pair { a: List::new(), b: 2 };
-  let rb1 = getB(&pp1);
-  pri(*rb1);
-  pp1.b = 8;
-  pri(pp1.b);
-  if (flagF) {
-  pri(take(v));
-  return 0;
+  let pp3: Pair = Pair { a: v, b: 5 };
+  if (flag) {
+  pri(consumePair(pp3));
+  } else {
+  pri(pp3.b);
   }
-  pri(v.len());
-  let mut c3 = &x;
-  let mut i3: i64 = 0;
-  while (i3 < 2) {
-  pri(*c3);
-  x = 9;
-  c3 = &y;
-  i3 = i3 + 1;
-  }
-  pri(*c3);
+  v = List::new();
   v.push(v[0]);
+  v.push(1);
   pri(v.len());
   pri(x);
   pri(y);
@@ -106,299 +141,42 @@ do main() -> i32 {
   return 0;
 }
 
-
-### FALSE_REJECT (#7) CLEAN ops=['early_return', 'break_move', 'break_move', 'break_move']
-/dev/shm/fzh/p6.stobx:18:7: error[O003]: use of possibly moved value 'v'
-    |   pri(v.len());
-    |       ^
-    = note: value 'v' may have been moved in a branch at line 15 (passed by value to 'take'
-struct Holder<'a> { s: &'a i64; }
-struct Pair { a: List<i64>; b: i64; }
-own do take(a: List<i64>) -> u64 { return a.len(); }
-own do consumePair(p: Pair) -> i64 { return p.b; }
-read do pickBoth<'a>(a: &'a i64, b: &'a i64) -> &'a i64 { return a; }
-do main() -> i32 {
-  let flag: bool = true;
-  let flagF: bool = false;
-  let mut x: i64 = 1;
-  let mut y: i64 = 2;
-  let mut z: i64 = 3;
-  let mut v: List<i64> = List::new();
-  v.push(1);
-  if (flagF) {
-  pri(take(v));
-  return 0;
-  }
-  pri(v.len());
-  let mut i2: i64 = 0;
-  while (i2 < 3) {
-  i2 = i2 + 1;
-  if (flagF) {
-  pri(take(v));
-  break;
-  }
-  pri(v.len());
-  }
-  v = List::new();
-  v.push(1);
-  let mut i3: i64 = 0;
-  while (i3 < 3) {
-  i3 = i3 + 1;
-  if (flagF) {
-  pri(take(v));
-  break;
-  }
-  pri(v.len());
-  }
-  v = List::new();
-  v.push(1);
-  let mut i4: i64 = 0;
-  while (i4 < 3) {
-  i4 = i4 + 1;
-  if (flagF) {
-  pri(take(v));
-  break;
-  }
-  pri(v.len());
-  }
-  v = List::new();
-  v.push(1);
-  pri(x);
-  pri(y);
-  pri(z);
-  pri(v.len());
-  return 0;
-}
-
-
-### FALSE_REJECT (#9) CLEAN ops=['two_phase', 'break_move', 'loop_carried', 'getb']
-/dev/shm/fzh/p8.stobx:6:44: error[O105]: cannot return reference to local variable 'p.b'
-   | read do getB<'a>(p: &'a Pair) -> &'a i64 { return &p.b; }
-   |                                            
-struct Holder<'a> { s: &'a i64; }
-struct Pair { a: List<i64>; b: i64; }
-own do take(a: List<i64>) -> u64 { return a.len(); }
-own do consumePair(p: Pair) -> i64 { return p.b; }
-read do pickBoth<'a>(a: &'a i64, b: &'a i64) -> &'a i64 { return a; }
-read do getB<'a>(p: &'a Pair) -> &'a i64 { return &p.b; }
-do main() -> i32 {
-  let flag: bool = true;
-  let flagF: bool = false;
-  let mut x: i64 = 1;
-  let mut y: i64 = 2;
-  let mut z: i64 = 3;
-  let mut v: List<i64> = List::new();
-  v.push(1);
-  v.push(v[0]);
-  pri(v.len());
-  let mut i2: i64 = 0;
-  while (i2 < 3) {
-  i2 = i2 + 1;
-  if (flagF) {
-  pri(take(v));
-  break;
-  }
-  pri(v.len());
-  }
-  v = List::new();
-  v.push(1);
-  let mut c3 = &x;
-  let mut i3: i64 = 0;
-  while (i3 < 2) {
-  pri(*c3);
-  x = 5;
-  c3 = &y;
-  i3 = i3 + 1;
-  }
-  pri(*c3);
-  let mut pp4: Pair = Pair { a: List::new(), b: 6 };
-  let rb4 = getB(&pp4);
-  pri(*rb4);
-  pp4.b = 9;
-  pri(pp4.b);
-  pri(x);
-  pri(y);
-  pri(z);
-  pri(v.len());
-  return 0;
-}
-
-
-### FALSE_REJECT (#10) CLEAN ops=['two_phase', 'early_return']
-/dev/shm/fzh/p9.stobx:15:7: error[O002]: use of partially moved value 'v'
-    |   pri(v.len());
-    |       ^
-    = note: field '[]' was moved at line 14 (moved into method 'push')
-    = suggestion: r
-struct Holder<'a> { s: &'a i64; }
-struct Pair { a: List<i64>; b: i64; }
-own do take(a: List<i64>) -> u64 { return a.len(); }
-own do consumePair(p: Pair) -> i64 { return p.b; }
-read do pickBoth<'a>(a: &'a i64, b: &'a i64) -> &'a i64 { return a; }
-do main() -> i32 {
-  let flag: bool = true;
-  let flagF: bool = false;
-  let mut x: i64 = 1;
-  let mut y: i64 = 2;
-  let mut z: i64 = 3;
-  let mut v: List<i64> = List::new();
-  v.push(1);
-  v.push(v[0]);
-  pri(v.len());
-  if (flagF) {
-  pri(take(v));
-  return 0;
-  }
-  pri(v.len());
-  pri(x);
-  pri(y);
-  pri(z);
-  pri(v.len());
-  return 0;
-}
-
-
-### FALSE_REJECT (#16) CLEAN ops=['loop_carried', 'early_return', 'two_phase']
-/dev/shm/fzh/p15.stobx:18:3: error[O104]: cannot assign to 'x' because it is borrowed
-    |   x = 7;
-    |   ^
-    = note: immutable borrow of 'x' starts at line 14 (held by 'c1')
-    = suggestion: do
-struct Holder<'a> { s: &'a i64; }
-struct Pair { a: List<i64>; b: i64; }
-own do take(a: List<i64>) -> u64 { return a.len(); }
-own do consumePair(p: Pair) -> i64 { return p.b; }
-read do pickBoth<'a>(a: &'a i64, b: &'a i64) -> &'a i64 { return a; }
-do main() -> i32 {
-  let flag: bool = true;
-  let flagF: bool = false;
-  let mut x: i64 = 1;
-  let mut y: i64 = 2;
-  let mut z: i64 = 3;
-  let mut v: List<i64> = List::new();
-  v.push(1);
-  let mut c1 = &x;
-  let mut i1: i64 = 0;
-  while (i1 < 2) {
-  pri(*c1);
-  x = 7;
-  c1 = &y;
-  i1 = i1 + 1;
-  }
-  pri(*c1);
-  if (flagF) {
-  pri(take(v));
-  return 0;
-  }
-  pri(v.len());
-  let e3 = &v[0];
-  v.push(*e3);
-  pri(v.len());
-  pri(x);
-  pri(y);
-  pri(z);
-  pri(v.len());
-  return 0;
-}
-
-
-### GEN_BUG (#28) BUG+MUT ops=['break_move', 'early_return', 'two_phase', 'getb']
-error[E0425]: cannot find value `e3` in this scope
-  --> /dev/shm/fzh/p27.rs:31:11
-   |
-31 |   v.push(*e3);
-   |           ^^ not found in this scope
-
-error: aborting due to 1 previous error
-
-For more
-struct Holder<'a> { s: &'a i64; }
-struct Pair { a: List<i64>; b: i64; }
-own do take(a: List<i64>) -> u64 { return a.len(); }
-own do consumePair(p: Pair) -> i64 { return p.b; }
-read do pickBoth<'a>(a: &'a i64, b: &'a i64) -> &'a i64 { return a; }
-read do getB<'a>(p: &'a Pair) -> &'a i64 { return &p.b; }
-do main() -> i32 {
-  let flag: bool = true;
-  let flagF: bool = false;
-  let mut x: i64 = 1;
-  let mut y: i64 = 2;
-  let mut z: i64 = 3;
-  let mut v: List<i64> = List::new();
-  v.push(1);
-  let mut i1: i64 = 0;
-  while (i1 < 3) {
-  i1 = i1 + 1;
-  if (flagF) {
-  pri(take(v));
-  }
-  pri(v.len());
-  }
-  v = List::new();
-  v.push(1);
-  if (flagF) {
-  pri(take(v));
-  return 0;
-  }
-  pri(v.len());
-  v.push(*e3);
-  let e3 = &v[0];
-  pri(v.len());
-  let mut pp4: Pair = Pair { a: List::new(), b: 7 };
-  let rb4 = getB(&pp4);
-  pri(*rb4);
-  pp4.b = 7;
-  pri(pp4.b);
-  pri(x);
-  pri(y);
-  pri(z);
-  pri(v.len());
-  return 0;
-}
-
-... 500/5000 OK=0 REJ=257 FA=0 FR=226 CR=0 OM=0
-... 1000/5000 OK=0 REJ=512 FA=0 FR=463 CR=0 OM=0
-... 1500/5000 OK=0 REJ=751 FA=0 FR=713 CR=0 OM=0
-... 2000/5000 OK=0 REJ=994 FA=0 FR=962 CR=0 OM=0
-... 2500/5000 OK=0 REJ=1228 FA=0 FR=1221 CR=0 OM=0
-... 3000/5000 OK=0 REJ=1479 FA=0 FR=1462 CR=0 OM=0
-... 3500/5000 OK=0 REJ=1714 FA=0 FR=1716 CR=0 OM=0
-... 4000/5000 OK=0 REJ=1967 FA=0 FR=1941 CR=0 OM=0
-... 4500/5000 OK=0 REJ=2226 FA=0 FR=2174 CR=0 OM=0
-... 5000/5000 OK=0 REJ=2495 FA=0 FR=2398 CR=0 OM=0
+... 1500/5000 OK=663 REJ=784 FA=0 FR=0 CR=1 OM=0
+... 2000/5000 OK=890 REJ=1044 FA=0 FR=0 CR=1 OM=0
+... 2500/5000 OK=1143 REJ=1278 FA=0 FR=0 CR=1 OM=0
+... 3000/5000 OK=1369 REJ=1531 FA=0 FR=0 CR=1 OM=0
+... 3500/5000 OK=1589 REJ=1794 FA=0 FR=0 CR=1 OM=0
+... 4000/5000 OK=1802 REJ=2063 FA=0 FR=0 CR=1 OM=0
+... 4500/5000 OK=2030 REJ=2317 FA=0 FR=0 CR=1 OM=0
+... 5000/5000 OK=2249 REJ=2577 FA=0 FR=0 CR=1 OM=0
 
 ===== HELL SUMMARY =====
-AGREE_REJECT     2495
-FALSE_REJECT     2398
-GEN_BUG          107
+AGREE_OK         2249
+AGREE_REJECT     2577
+CRASH            1
+GEN_BUG          173
 
 label x category:
-  BUG        AGREE_REJECT   1890
-  BUG+MUT    AGREE_REJECT   470
-  BUG+MUT    FALSE_REJECT   115
-  BUG+MUT    GEN_BUG        36
-  CLEAN      FALSE_REJECT   1896
-  CLEAN+MUT  AGREE_REJECT   135
-  CLEAN+MUT  FALSE_REJECT   387
-  CLEAN+MUT  GEN_BUG        71
+  BUG        AGREE_REJECT   1907
+  BUG+MUT    AGREE_OK       72
+  BUG+MUT    AGREE_REJECT   469
+  BUG+MUT    GEN_BUG        79
+  CLEAN      AGREE_OK       1852
+  CLEAN+MUT  AGREE_OK       325
+  CLEAN+MUT  AGREE_REJECT   201
+  CLEAN+MUT  CRASH          1
+  CLEAN+MUT  GEN_BUG        94
 
 rustc -> stobx:
-  E0382  -> O002  x61
-  E0382  -> O003  x236
-  E0382  -> O006  x263
-  E0382  -> O104  x144
-  E0382  -> O105  x333
-  E0382  -> O106  x1
-  E0502  -> O002  x17
-  E0502  -> O003  x45
-  E0502  -> O006  x35
-  E0502  -> O104  x187
-  E0502  -> O105  x138
-  E0502  -> O106  x4
-  E0506  -> O002  x25
-  E0506  -> O003  x44
-  E0506  -> O006  x43
-  E0506  -> O104  x230
-  E0506  -> O105  x689
+  E0382  -> O001  x225
+  E0382  -> O002  x156
+  E0382  -> O003  x334
+  E0382  -> O006  x302
+  E0499  -> O101  x7
+  E0502  -> O101  x178
+  E0502  -> O104  x145
+  E0502  -> O108  x149
+  E0506  -> O104  x918
+  E0597  -> O111  x163
 
-VERDICT: CLEAN (0 false accepts / 0 crashes / 0 mismatches)
+VERDICT: 1 PROBLEMS, see ### above

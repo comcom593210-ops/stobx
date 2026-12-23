@@ -5,7 +5,7 @@ DRY = len(sys.argv) > 1 and sys.argv[1] == "--dry"
 N = int(sys.argv[1]) if len(sys.argv) > 1 and not DRY else 5000
 SEED = int(sys.argv[2]) if len(sys.argv) > 2 else 31337
 STOBX = ["./build/stobx_llvm", "--strict-intent", "--no-fix", "--run"]
-D = "/dev/shm/fzh" if os.path.isdir("/dev/shm") else "/tmp/fzh"
+D = "/tmp/fzh"
 os.makedirs(D, exist_ok=True)
 BORROW = {"E0382","E0499","E0502","E0503","E0505","E0506","E0507","E0597","E0716","E0515","E0381",
           "E0384","E0594","E0596","E0373","E0713","E0521","E0621"}

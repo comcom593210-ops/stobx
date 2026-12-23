@@ -1,0 +1,224 @@
+FEATURES:
+  ON  holder     
+  ON  pick       
+  ON  mutparam   
+  ON  reborrow   
+  ON  elemref    
+  ON  pair       
+  ON  copyref    
+  ON  cmp        
+  ON  loopctl    
+
+Running 5000 programs, seed=2026, workers=2
+... 500/5000 OK=178 REJ=288 FA=0 FR=0 CR=0 OM=0
+... 1000/5000 OK=376 REJ=565 FA=0 FR=1 CR=0 OM=0
+... 1500/5000 OK=558 REJ=853 FA=0 FR=4 CR=0 OM=0
+... 2000/5000 OK=741 REJ=1133 FA=0 FR=11 CR=0 OM=0
+... 2500/5000 OK=902 REJ=1429 FA=0 FR=14 CR=0 OM=0
+... 3000/5000 OK=1078 REJ=1708 FA=0 FR=21 CR=0 OM=0
+... 3500/5000 OK=1264 REJ=1989 FA=0 FR=24 CR=0 OM=0
+... 4000/5000 OK=1436 REJ=2275 FA=0 FR=30 CR=0 OM=0
+... 4500/5000 OK=1594 REJ=2573 FA=0 FR=35 CR=0 OM=0
+... 5000/5000 OK=1772 REJ=2847 FA=0 FR=43 CR=0 OM=0
+
+===== TITAN SUMMARY =====
+AGREE_OK         1772
+AGREE_PANIC      2
+AGREE_REJECT     2847
+FALSE_REJECT     43
+GEN_BUG          336
+
+label x category:
+  GEN  AGREE_OK       1077
+  GEN  AGREE_REJECT   1680
+  GEN  FALSE_REJECT   26
+  MUT  AGREE_OK       695
+  MUT  AGREE_PANIC    2
+  MUT  AGREE_REJECT   1167
+  MUT  FALSE_REJECT   17
+  MUT  GEN_BUG        336
+
+false reject by code:
+ O111 x15
+ O101 x9
+ O104 x7
+ O006 x7
+ O001 x3
+ O102 x2
+
+rustc -> stobx:
+  E0382  -> C005  x4
+  E0382  -> O001  x169
+  E0382  -> O002  x7
+  E0382  -> O003  x196
+  E0382  -> O006  x311
+  E0382  -> O101  x6
+  E0382  -> O102  x3
+  E0382  -> O104  x4
+  E0382  -> O106  x157
+  E0382  -> O111  x6
+  E0499  -> O001  x1
+  E0499  -> O006  x1
+  E0499  -> O101  x104
+  E0499  -> O104  x4
+  E0499  -> O108  x4
+  E0502  -> C005  x1
+  E0502  -> C012  x1
+  E0502  -> O001  x5
+  E0502  -> O003  x1
+  E0502  -> O006  x22
+  E0502  -> O101  x738
+  E0502  -> O104  x36
+  E0502  -> O108  x444
+  E0502  -> O111  x5
+  E0503  -> O001  x1
+  E0503  -> O006  x1
+  E0503  -> O101  x57
+  E0505  -> O006  x3
+  E0505  -> O102  x50
+  E0506  -> C012  x1
+  E0506  -> O001  x1
+  E0506  -> O006  x5
+  E0506  -> O101  x4
+  E0506  -> O104  x409
+  E0506  -> O106  x1
+  E0506  -> O111  x4
+  E0596  -> C005  x1
+  E0596  -> O001  x1
+  E0596  -> O101  x1
+  E0597  -> O003  x1
+  E0597  -> O006  x1
+  E0597  -> O101  x3
+  E0597  -> O104  x3
+  E0597  -> O111  x69
+
+##### GEN_BUG  (program #15, reduced in 0 checks, saved titan_findings/GEN_BUG_15.stobx/.rs)
+error[E0308]: mismatched types
+do main() -> i32 {
+  let flag: bool = true;
+  let flagF: bool = false;
+  let mut x: i64 = 1;
+  let mut y: i64 = 2;
+  let mut z: i64 = 3;
+  let mut v: List<i64> = List::new();
+  v.push(1);
+  let mut h1: Holder = Holder { s: &z };
+  h1 = Holder { s: &y };
+  pri(v.len());
+  if (flagF) {
+    let mut r2 = &y;
+    let mut w3: i64 = 0;
+    while (w3 < 2) {
+      pri(x);
+      pri(take(v));
+      let p4 = pickBoth(&x, &z);
+      w3 = w3 + 1;
+    }
+    let mut l5: i64 = 6;
+    r2 = &l5;
+    v = List::new();
+    v.push(7);
+  } else {
+    z = Holder { s: &y };
+  }
+  let mut h6: Holder = Holder { s: &x };
+  v = List::new();
+  v.push(8);
+  let mut r7 = &z;
+  let mut p8 = pickBoth(&z, &y);
+  v.push(4);
+  pri(x);
+  pri(y);
+  pri(z);
+  pri(v.len());
+  return 0;
+}
+
+
+##### GEN_BUG  (program #26, reduced in 0 checks, saved titan_findings/GEN_BUG_26.stobx/.rs)
+error[E0425]: cannot find value `p2` in this scope
+do main() -> i32 {
+  let flag: bool = true;
+  let flagF: bool = false;
+  let mut x: i64 = 1;
+  let mut y: i64 = 2;
+  let mut z: i64 = 3;
+  let mut v: List<i64> = List::new();
+  v.push(1);
+  v.push(5);
+  let r1 = &x;
+  pri(*r1);
+  pri(*r1);
+  let x = pickBoth(r1, &z);
+  pri(*p2);
+  pri(*p2);
+  pri(x);
+  pri(y);
+  pri(z);
+  pri(v.len());
+  return 0;
+}
+
+
+##### FALSE_REJECT  (program #626, reduced in 59 checks, saved titan_findings/FALSE_REJECT_626.stobx/.rs)
+/tmp/titan/t5061.stobx:14:5: error[O104]: cannot assign to 'x' because it is borrowed
+do main() -> i32 {
+  let mut x: i64 = 1;
+  let mut y: i64 = 2;
+  let mut w6: i64 = 0;
+  while (w6 < 2) {
+    let mut p7 = pickBoth(&x, &y);
+    x = 7;
+    let mut l8: i64 = 4;
+    p7 = &l8;
+    pri(*p7);
+    w6 = w6 + 1;
+  }
+  return 0;
+}
+
+
+##### FALSE_REJECT  (program #1230, reduced in 33 checks, saved titan_findings/FALSE_REJECT_1230.stobx/.rs)
+/tmp/titan/t5095.stobx:12:12: error[O101]: cannot borrow 'y' as mutable because it is already borrowed as immutable
+do main() -> i32 {
+  let mut y: i64 = 2;
+  let mut z: i64 = 3;
+  let mut p1 = pickBoth(&y, &z);
+  pri(bump(&mut y));
+  p1 = &y;
+  pri(*p1);
+  return 0;
+}
+
+
+##### FALSE_REJECT  (program #1278, reduced in 42 checks, saved titan_findings/FALSE_REJECT_1278.stobx/.rs)
+/tmp/titan/t5138.stobx:13:5: error[O111]: 'l7' does not live long enough for 'r1'
+do main() -> i32 {
+  let mut y: i64 = 2;
+  let mut r1 = &y;
+  if (y > 4) {
+    let mut l7: i64 = 8;
+    r1 = &l7;
+    r1 = &y;
+  }
+  pri(*r1);
+  return 0;
+}
+
+
+##### FALSE_REJECT  (program #1492, reduced in 30 checks, saved titan_findings/FALSE_REJECT_1492.stobx/.rs)
+/tmp/titan/t5169.stobx:14:3: error[O104]: cannot assign to 'm1' because it is borrowed
+do main() -> i32 {
+  let mut x: i64 = 1;
+  let mut z: i64 = 3;
+  let mut m1 = &mut z;
+  let q3 = &mut *m1;
+  let q5 = &mut *q3;
+  m1 = &mut x;
+  pri(*q5);
+  return 0;
+}
+
+
+rustc-accepted programs: 1815/5000  generator bugs: 336
+VERDICT: CLEAN (0 false accepts / 0 crashes / 0 mismatches)

@@ -153,13 +153,10 @@ void BorrowChecker::bindHolder(const std::string& holderVar, uint64_t loanId) {
 }
 
 void BorrowChecker::releaseHolder(const std::string& holderVar) {
-    auto it = holderToLoan_.find(holderVar);
-    if (it == holderToLoan_.end()) return;
-    const uint64_t oldId = it->second;
-    holderToLoan_.erase(it);
+    holderToLoan_.erase(holderVar);
     activeLoans_.erase(
         std::remove_if(activeLoans_.begin(), activeLoans_.end(),
-                       [oldId](const Loan& loan) { return loan.id == oldId; }),
+                       [&holderVar](const Loan& loan) { return loan.holderVar == holderVar; }),
         activeLoans_.end()
     );
 }

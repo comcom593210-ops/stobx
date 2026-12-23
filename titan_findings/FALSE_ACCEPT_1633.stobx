@@ -1,0 +1,22 @@
+own do take(a: List<i64>) -> u64 { return a.len(); }
+struct Holder<'a> { s: &'a i64; }
+do bump(a: &mut i64) -> i64 { *a = *a + 1; return *a; }
+do addTo(a: &mut i64, b: &i64) -> i64 { *a = *a + *b; return *a; }
+struct Pair { a: List<i64>; b: i64; }
+own do consumePair(p: Pair) -> i64 { return p.b; }
+read do pickBoth<'a>(a: &'a i64, b: &'a i64) -> &'a i64 { return a; }
+do main() -> i32 {
+  let flag: bool = true;
+  let mut x: i64 = 1;
+  let mut y: i64 = 2;
+  let m3 = &mut y;
+  if (x > 5) {
+    if (flag) {
+      let mut r4 = &y;
+      *m3 = 3;
+    }
+  } else {
+    pri(bump(m3));
+  }
+  return 0;
+}
