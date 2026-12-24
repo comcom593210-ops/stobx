@@ -920,7 +920,7 @@ void OwnershipChecker::checkStatement(ASTNode* node) {
         auto _divB = [](const std::vector<std::unique_ptr<ASTNode>>& stmts) {
             if (stmts.empty()) return false;
             ASTNode* last = stmts.back().get();
-            return dynamic_cast<ReturnASTNode*>(last) || dynamic_cast<BreakASTNode*>(last) || dynamic_cast<ContinueASTNode*>(last);
+            return dynamic_cast<ReturnASTNode*>(last) || dynamic_cast<BreakASTNode*>(last);
         };
         auto _collectBranchUses = [&](const std::vector<std::unique_ptr<ASTNode>>& bst, std::unordered_set<std::string>& out) {
             std::function<void(ASTNode*)> walk = [&](ASTNode* n) {
@@ -1482,6 +1482,23 @@ if (auto* v = dynamic_cast<VariableASTNode*>(node)) {
 }
 
 void OwnershipChecker::checkExprConsume(ASTNode* node, const std::string& reason) {
+    if (auto* _cidx = dynamic_cast<IndexASTNode*>(node)) {
+        Place _cp;
+        if (extractPlace(_cidx->target.get(), _cp)) {
+            if (const TrackedBinding* _cb = tracker_.lookup(_cp.root)) {
+                const std::string& _tn = _cb->typeName;
+                size_t _lt = _tn.find('<'), _gt = _tn.rfind('>');
+                if (_lt != std::string::npos && _gt != std::string::npos && _gt > _lt + 1) {
+                    std::string _elem = _tn.substr(_lt + 1, _gt - _lt - 1);
+                    if (registry_.classifyType(_elem, 0, false, false, "") == OwnershipTrait::Copy) {
+                        checkExprRead(_cidx->target.get());
+                        checkExprRead(_cidx->index.get());
+                        return;
+                    }
+                }
+            }
+        }
+    }
     if (!node) return;
     if (auto* aw = dynamic_cast<AwaitASTNode*>(node)) {
         checkExprRead(aw);

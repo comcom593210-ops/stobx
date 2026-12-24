@@ -1,0 +1,95 @@
+extern do InitWindow(w: i32, h: i32, title: string);
+extern do SetTargetFPS(fps: i32);
+extern do WindowShouldClose() -> bool;
+extern do CloseWindow();
+extern do BeginDrawing();
+extern do EndDrawing();
+extern do ClearBackground(color: i32);
+extern do DrawRectangle(x: i32, y: i32, w: i32, h: i32, color: i32);
+extern do DrawText(text: string, x: i32, y: i32, size: i32, color: i32);
+extern do IsKeyDown(key: i32) -> bool;
+extern do GetRandomValue(min: i32, max: i32) -> i32;
+
+do rgba(r: i32, g: i32, b: i32, a: i32) -> i32 {
+    return (r + (g * 256) + (b * 65536)) - ((256 - a) * 16777216);
+}
+
+do hit(px: i32, py: i32, pw: i32, ph: i32, mx: i32, my: i32, mw: i32, mh: i32) -> bool {
+    return px < mx + mw and px + pw > mx and py < my + mh and py + ph > my;
+}
+
+unsafe do main() -> i32 {
+    let W: i32 = 800;
+    let H: i32 = 600;
+    InitWindow(W, H, "Stobx Dodger 2D (Raylib)");
+    SetTargetFPS(60);
+
+    let bg: i32 = rgba(15, 20, 38, 255);
+    let c_player: i32 = rgba(0, 220, 255, 255);
+    let c_m1: i32 = rgba(255, 70, 85, 255);
+    let c_m2: i32 = rgba(255, 165, 40, 255);
+    let c_m3: i32 = rgba(255, 230, 80, 255);
+    let c_white: i32 = rgba(240, 245, 255, 255);
+    let c_red: i32 = rgba(255, 80, 90, 255);
+
+    let mut px: i32 = 380;
+    let py: i32 = 520;
+    let pw: i32 = 44;
+    let ph: i32 = 44;
+
+    let mut m1x: i32 = GetRandomValue(0, W - 40);
+    let mut m1y: i32 = -60;
+    let mut m2x: i32 = GetRandomValue(0, W - 40);
+    let mut m2y: i32 = -260;
+    let mut m3x: i32 = GetRandomValue(0, W - 40);
+    let mut m3y: i32 = -460;
+
+    let mut score: i32 = 0;
+    let mut dead: bool = false;
+
+    while (WindowShouldClose() == false) {
+        if (dead == false) {
+            if (IsKeyDown(263) or IsKeyDown(65)) { px = px - 7; }
+            if (IsKeyDown(262) or IsKeyDown(68)) { px = px + 7; }
+            if (px < 0) { px = 0; }
+            if (px > W - pw) { px = W - pw; }
+
+            let spd: i32 = 5 + (score / 5);
+            m1y = m1y + spd;
+            m2y = m2y + spd + 1;
+            m3y = m3y + spd + 2;
+
+            if (m1y > H) { m1y = -40; m1x = GetRandomValue(0, W - 40); score = score + 1; }
+            if (m2y > H) { m2y = -40; m2x = GetRandomValue(0, W - 40); score = score + 1; }
+            if (m3y > H) { m3y = -40; m3x = GetRandomValue(0, W - 40); score = score + 1; }
+
+            if (hit(px, py, pw, ph, m1x, m1y, 38, 38)) { dead = true; }
+            if (hit(px, py, pw, ph, m2x, m2y, 38, 38)) { dead = true; }
+            if (hit(px, py, pw, ph, m3x, m3y, 38, 38)) { dead = true; }
+        } else {
+            if (IsKeyDown(32) or IsKeyDown(82)) {
+                px = 380;
+                m1y = -60;  m1x = GetRandomValue(0, W - 40);
+                m2y = -260; m2x = GetRandomValue(0, W - 40);
+                m3y = -460; m3x = GetRandomValue(0, W - 40);
+                score = 0;
+                dead = false;
+            }
+        }
+
+        BeginDrawing();
+        ClearBackground(bg);
+        DrawRectangle(px, py, pw, ph, c_player);
+        DrawRectangle(m1x, m1y, 38, 38, c_m1);
+        DrawRectangle(m2x, m2y, 38, 38, c_m2);
+        DrawRectangle(m3x, m3y, 38, 38, c_m3);
+        DrawText("STOBX DODGER 2D - ARROWS / A-D", 20, 18, 22, c_white);
+        if (dead) {
+            DrawText("GAME OVER! PRESS SPACE OR R", 190, 270, 28, c_red);
+        }
+        EndDrawing();
+    }
+
+    CloseWindow();
+    return 0;
+}

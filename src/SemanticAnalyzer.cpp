@@ -1692,6 +1692,16 @@ void SemanticAnalyzer::visit(IndexASTNode& node) {
         lastExprType = makeErrorType();
         return;
     }
+    TypeInfo _derefBase = baseTy;
+    if (_derefBase.pointerDepth == 1) {
+        _derefBase.pointerDepth = 0;
+        if (_derefBase.isList() && _derefBase.elementType) {
+            lastExprType = *_derefBase.elementType;
+            lastExprIsLValue = true;
+            lastExprIsMutable = baseMut || baseTy.isMutable;
+            return;
+        }
+    }
     if (baseTy.isList() && baseTy.elementType) {
         lastExprType = *baseTy.elementType;
         lastExprIsLValue = baseLVal;
@@ -1741,6 +1751,12 @@ void SemanticAnalyzer::visit(IndexASTNode& node) {
 
     if (baseTy.isPointer()) {
         TypeInfo elem = baseTy.derefOnce();
+        if (elem.isList() && elem.elementType) {
+            lastExprType = *elem.elementType;
+            lastExprIsLValue = true;
+            lastExprIsMutable = baseTy.isMutable || baseMut;
+            return;
+        }
         if (elem.isVoid()) {
             elem = makeBuiltinType("u8");
         }
@@ -1966,10 +1982,23 @@ void SemanticAnalyzer::visit(FunctionCallASTNode& node) {
     if (!hasImplicitSelf) {
         if (SymbolInfo* varSym = lookupSymbol(fnName)) {
             if (varSym->type.kind == TypeInfo::Kind::Function) {
-                for (const auto& arg : node.arguments) {
-                    evalExpr(arg.get());
+                const FunctionSignature* targetSig = findFunctionSignature(varSym->type.name);
+                for (size_t _ci = 0; _ci < node.arguments.size(); ++_ci) {
+                    const TypeInfo* _cexp = (targetSig && _ci < targetSig->paramTypes.size()) ? &targetSig->paramTypes[_ci] : nullptr;
+                    if (_cexp && _cexp->pointerDepth == 1 && node.arguments[_ci] &&
+                        !dynamic_cast<UnaryASTNode*>(node.arguments[_ci].get())) {
+                        bool _cL = false, _cM = false;
+                        TypeInfo _cP = evalExpr(node.arguments[_ci].get(), nullptr, &_cL, &_cM);
+                        if (!_cP.isError() && _cP.pointerDepth == 0 && _cL && (!_cexp->isMutable || _cM)) {
+                            const Span _csp = node.arguments[_ci]->span;
+                            auto _cw = std::make_unique<UnaryASTNode>(_cexp->isMutable ? "&mut" : "&", std::move(node.arguments[_ci]));
+                            _cw->span = _csp;
+                            node.arguments[_ci] = std::move(_cw);
+                        }
+                    }
+                    evalExpr(node.arguments[_ci].get(), _cexp);
                 }
-                if (const FunctionSignature* targetSig = findFunctionSignature(varSym->type.name)) {
+                if (targetSig) {
                     lastExprType = targetSig->returnType;
                 } else if (varSym->type.elementType) {
                     lastExprType = *varSym->type.elementType;
@@ -2076,7 +2105,18 @@ void SemanticAnalyzer::visit(FunctionCallASTNode& node) {
     for (size_t i = 0; i < actualCount; ++i) {
                 const TypeInfo* exp = (i < expectedCount) ? &sig->paramTypes[i + paramOffset] : nullptr;
 
-        TypeInfo argTy = evalExpr(node.arguments[i].get(), exp);
+        if (exp && exp->pointerDepth == 1 && node.arguments[i] &&
+                !dynamic_cast<UnaryASTNode*>(node.arguments[i].get())) {
+                bool _abLval = false, _abMut = false;
+                TypeInfo _probeTy = evalExpr(node.arguments[i].get(), nullptr, &_abLval, &_abMut);
+                if (!_probeTy.isError() && _probeTy.pointerDepth == 0 && _abLval && (!exp->isMutable || _abMut)) {
+                    const Span _sp = node.arguments[i]->span;
+                    auto _w = std::make_unique<UnaryASTNode>(exp->isMutable ? "&mut" : "&", std::move(node.arguments[i]));
+                    _w->span = _sp;
+                    node.arguments[i] = std::move(_w);
+                }
+            }
+            TypeInfo argTy = evalExpr(node.arguments[i].get(), exp);
         if (exp && !exp->isError() && !argTy.isError()) {
             if (!isImplicitlyConvertible(*exp, argTy)) {
                 recordDiagnostic(CodeGenDiag::makeTypeMismatch(

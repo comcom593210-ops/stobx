@@ -4262,7 +4262,13 @@ llvm::Value* CodeGen::generateAddressOfExpression(ASTNode* expr, TypeInfo* outTy
         llvm::Value* idxVal = generateExpression(idxNode->index.get(), &idxTy);
         idxVal = requireValue(idxVal, idxTy, idxNode->index ? idxNode->index->span : idxNode->span);
         idxVal = castValueToType(idxVal, idxTy, makeBuiltinTypeInfo("isize"), idxNode->span, true);
-        if (baseTy.isListType() && baseTy.elementType) {
+        if (baseTy.isPointer()) {
+        TypeInfo _d = baseTy.derefOnce();
+        if (_d.isListType() && _d.elementType) {
+            baseTy = _d;
+        }
+    }
+    if (baseTy.isListType() && baseTy.elementType) {
             llvm::StructType* listStructTy = llvm::StructType::get(
                 context, {getPtrType(), getInt64Type(), getInt64Type()}
             );
@@ -4889,6 +4895,12 @@ void CodeGen::visit(IndexASTNode& node) {
         lastValueIsLValue = false;
         lastValueIsMutable = false;
         return;
+    }
+    if (baseTy.isPointer()) {
+        TypeInfo _d = baseTy.derefOnce();
+        if (_d.isListType() && _d.elementType) {
+            baseTy = _d;
+        }
     }
     if (baseTy.isListType() && baseTy.elementType) {
         llvm::StructType* listStructTy = llvm::StructType::get(
@@ -6160,6 +6172,14 @@ void CodeGen::visit(BinaryASTNode& node) {
             }
         } else {
             const bool isSigned = isSignedIntType(commonTy);
+            if (lVal->getType()->isIntegerTy() && rVal->getType()->isIntegerTy() &&
+                lVal->getType() != rVal->getType()) {
+                unsigned lw = lVal->getType()->getIntegerBitWidth();
+                unsigned rw = rVal->getType()->getIntegerBitWidth();
+                llvm::Type* wideTy = lw > rw ? lVal->getType() : rVal->getType();
+                lVal = builder->CreateIntCast(lVal, wideTy, isSigned, "cmp.lw");
+                rVal = builder->CreateIntCast(rVal, wideTy, isSigned, "cmp.rw");
+            }
             if (node.op == "==") lastValue = builder->CreateICmpEQ(lVal, rVal, "eq");
             else if (node.op == "!=") lastValue = builder->CreateICmpNE(lVal, rVal, "ne");
             else if (node.op == "<") lastValue = isSigned ? builder->CreateICmpSLT(lVal, rVal, "slt") : builder->CreateICmpULT(lVal, rVal, "ult");

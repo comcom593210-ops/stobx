@@ -6,6 +6,8 @@
 #include <vector>
 #include <string>
 #include <cctype>
+#include <unordered_set>
+#include <filesystem>
 
 struct GroupInfo {
     int number;
@@ -25,25 +27,63 @@ static bool isMarker(const std::string& line, int& number) {
     return true;
 }
 
+static bool readLinesRec(
+    const std::string& filename,
+    std::vector<std::string>& lines,
+    std::unordered_set<std::string>& imported,
+    std::unordered_set<std::string>& active
+) {
+    std::error_code ec;
+    auto absP = std::filesystem::weakly_canonical(std::filesystem::path(filename), ec);
+    std::string key = ec ? filename : absP.string();
+    if (active.count(key)) {
+        std::cerr << "Error: Circular import detected: " << filename << "\n";
+        return false;
+    }
+    if (imported.count(key)) {
+        return true;
+    }
+    std::ifstream file(filename);
+    if (!file.is_open()) {
+        std::cerr << "Error: Could not open file " << filename << "\n";
+        return false;
+    }
+    active.insert(key);
+    std::filesystem::path baseDir = std::filesystem::path(filename).parent_path();
+    std::string line;
+    while (std::getline(file, line)) {
+        size_t p = 0;
+        while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) ++p;
+        if (line.compare(p, 7, "import ") == 0) {
+            size_t q1 = line.find('"', p + 7);
+            size_t q2 = (q1 != std::string::npos) ? line.find('"', q1 + 1) : std::string::npos;
+            if (q1 != std::string::npos && q2 != std::string::npos) {
+                std::string rel = line.substr(q1 + 1, q2 - q1 - 1);
+                std::filesystem::path incPath = std::filesystem::path(rel);
+                if (incPath.is_relative() && !baseDir.empty() && !std::filesystem::exists(incPath, ec)) {
+                    incPath = baseDir / incPath;
+                }
+                if (!readLinesRec(incPath.string(), lines, imported, active)) {
+                    active.erase(key);
+                    return false;
+                }
+                continue;
+            }
+        }
+        lines.push_back(line);
+    }
+    active.erase(key);
+    imported.insert(key);
+    return true;
+}
+
 static bool readLines(
     const std::string& filename,
     std::vector<std::string>& lines
 ) {
-    std::ifstream file(filename);
-
-    if (!file.is_open()) {
-        std::cerr << "Error: Could not open file "
-                  << filename << "\n";
-        return false;
-    }
-
-    std::string line;
-
-    while (std::getline(file, line)) {
-        lines.push_back(line);
-    }
-
-    return true;
+    std::unordered_set<std::string> imported;
+    std::unordered_set<std::string> active;
+    return readLinesRec(filename, lines, imported, active);
 }
 
 static bool writeLines(

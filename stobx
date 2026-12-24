@@ -1,27 +1,109 @@
 #!/usr/bin/env python3
-import os, shutil, subprocess, sys
+import os, re, shutil, subprocess, sys
 
 REPO = os.path.dirname(os.path.realpath(__file__))
 BIN = os.path.join(REPO, "build", "stobx_llvm")
 
-HELP = """Stobx CLI
+RED = "\033[1;31m"
+YEL = "\033[1;33m"
+GRN = "\033[1;32m"
+CYN = "\033[1;36m"
+DIM = "\033[2m"
+RST = "\033[0m"
+
+HELP = """Stobx CLI (Intent Ownership Mode)
 
 Usage:
-  stobx run <file.stobx>
-  stobx build <file.stobx> [--target linux|windows|android|<triple>] [-o <out>]
-  stobx check <file.stobx>
-  stobx explain <file.stobx>
-  stobx fix <file.stobx>
+  stobx run <file.stobx> [--legacy]
+  stobx build <file.stobx> [--target linux|windows|android|<triple>] [-o <out>] [--link "..."] [--legacy]
+  stobx check <file.stobx> [--legacy]
+  stobx explain <file.stobx> [--legacy]
+  stobx fix <file.stobx> [--legacy]
   stobx targets
   stobx help
 """
 
+def strip_str_and_comment(line):
+    line = re.sub(r'"(?:\\.|[^"\\])*"', lambda m: " " * len(m.group(0)), line)
+    idx = line.find("//")
+    if idx != -1:
+        line = line[:idx]
+    return line
+
+def check_intent_only(path):
+    if not path or not os.path.isfile(path):
+        return True
+    try:
+        lines = open(path, "r", encoding="utf-8").read().splitlines()
+    except OSError:
+        return True
+    errors = []
+    for ln, raw in enumerate(lines, 1):
+        code = strip_str_and_comment(raw)
+        spans = []
+        def add(start, end, after, why):
+            for s, e in spans:
+                if not (end <= s or start >= e):
+                    return
+            spans.append((start, end))
+            errors.append((ln, start + 1, end - start, raw, raw[start:end].strip(), after, why))
+
+        # 1. Old parameter syntax: name: &mut Type | name: &'a Type | name: &Type
+        for m in re.finditer(r'\b([A-Za-z_]\w*)\s*:\s*&(?:(\'[A-Za-z_]\w*)\s+)?(mut\s+)?([A-Za-z_]\w*(?:<[^>]+>)?)', code):
+            pname, is_mut, ty = m.group(1), m.group(3), m.group(4)
+            after = f"edit {pname}: {ty}" if is_mut else f"read {pname}: {ty}"
+            why = "Stobx uses Intent Ownership instead of legacy '&mut'/'&' parameters."
+            add(m.start(), m.end(), after, why)
+
+        # 2. Old return reference: -> &mut Type | -> &'a Type | -> &Type
+        for m in re.finditer(r'->\s*&(?:(\'[A-Za-z_]\w*)\s+)?(mut\s+)?([A-Za-z_]\w*(?:<[^>]+>)?)', code):
+            after = f"-> {m.group(3)}"
+            add(m.start(), m.end(), after, "Returning raw references is disabled; return an owned value instead.")
+
+        # 3. Call-site borrow: fn(&mut x) or fn(&x) or fn(&a[0])
+        for m in re.finditer(r'[(,]\s*(&(mut\s+)?([A-Za-z_]\w*(?:\[[^\]]*\])?))', code):
+            add(m.start(1), m.end(1), m.group(3), "Auto-borrow is built into Stobx — pass the value directly without '&' or '&mut'.")
+
+        # 4. Local borrow or return borrow: let r = &x; | return &x; | let r = &a[0];
+        for m in re.finditer(r'(?:=|\breturn\b)\s*(&(mut\s+)?([A-Za-z_]\w*(?:\[[^\]]*\])?))', code):
+            add(m.start(1), m.end(1), m.group(3), "Manual '&' / '&mut' borrows are disabled; use Intent Ownership (read/edit/own).")
+
+        # 5. Dereference: *r (excludes multiplication like 'a * b' or '2 * x')
+        for m in re.finditer(r'(?:^|[(,\[=;!+/\-<>&\s])\s*(\*([A-Za-z_]\w*))', code):
+            before_pos = m.start(1)
+            prev = code[:before_pos].rstrip()
+            if prev and (prev[-1].isalnum() or prev[-1] in "_)]"):
+                continue
+            add(m.start(1), m.end(1), m.group(2), "Manual dereference '*r' is disabled in Intent Ownership mode.")
+
+    if not errors:
+        return True
+    for ln, col, length, raw, before, after, why in errors:
+        caret = " " * max(0, col - 1) + "^" * max(1, length)
+        print(f"{RED}error[I010]{RST}: legacy Rust-style borrow syntax is disabled in Stobx", file=sys.stderr)
+        print(f"  {CYN}-->{RST} {path}:{ln}:{col}", file=sys.stderr)
+        print(f"   {CYN}|{RST}", file=sys.stderr)
+        print(f"{ln:3d} {CYN}|{RST} {raw}", file=sys.stderr)
+        print(f"   {CYN}|{RST} {RED}{caret}{RST}", file=sys.stderr)
+        print(f"   {YEL}= why:{RST} {why}", file=sys.stderr)
+        print(f"   {RED}- before:{RST} {before}", file=sys.stderr)
+        print(f"   {GRN}+ after :{RST} {after}", file=sys.stderr)
+        print(f"   {DIM}= hint: use Stobx Intent Ownership (read / edit / own / auto / task / raw){RST}\n", file=sys.stderr)
+    print(f"{RED}SUMMARY:{RST} {len(errors)} legacy syntax error(s) blocked by Intent Ownership Guard [I010]", file=sys.stderr)
+    return False
+
+def find_stobx_file(rest):
+    for a in rest:
+        if a.endswith(".stobx"):
+            return a
+    return None
+
 def show_targets():
     ndk = os.environ.get("ANDROID_NDK_HOME", "")
     print("Supported targets:")
-    print(f" linux (x86_64-unknown-linux-gnu) clang: {'OK' if shutil.which('clang') else 'MISSING'}")
-    print(f" windows (x86_64-pc-windows-gnu) mingw: {'OK' if shutil.which('x86_64-w64-mingw32-gcc') else 'MISSING'}")
-    print(f" android (aarch64-linux-android24) ndk: {'OK (' + ndk + ')' if ndk and os.path.isdir(ndk) else 'NOT SET (emits .o)'}")
+    print(f"  linux    (x86_64-unknown-linux-gnu)  clang: {'OK' if shutil.which('clang') else 'MISSING'}")
+    print(f"  windows  (x86_64-pc-windows-gnu)     mingw: {'OK' if shutil.which('x86_64-w64-mingw32-gcc') else 'MISSING'}")
+    print(f"  android  (aarch64-linux-android24)   ndk:   {'OK (' + ndk + ')' if ndk and os.path.isdir(ndk) else 'NOT SET (emits .o)'}")
 
 def main():
     args = sys.argv[1:]
@@ -30,12 +112,18 @@ def main():
         return 0
     cmd = args[0]
     rest = args[1:]
+    legacy = "--legacy" in rest
+    rest = [a for a in rest if a != "--legacy"]
     if cmd == "targets":
         show_targets()
         return 0
     if not os.path.isfile(BIN):
         print(f"stobx: compiler not built at {BIN}", file=sys.stderr)
         return 1
+    if not legacy and cmd in ("run", "build", "check", "explain", "fix"):
+        sf = find_stobx_file(rest)
+        if sf and not check_intent_only(sf):
+            return 1
     if cmd == "run":
         flags = [BIN, "--strict-intent", "--no-fix", "--run"] + rest
     elif cmd == "build":

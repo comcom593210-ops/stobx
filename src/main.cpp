@@ -40,6 +40,7 @@ struct CliOptions {
     bool autoFixIntent = false;
     std::string target;
     std::string outputPath;
+ std::string extraLinkArgs;
 };
 
 bool parseCliArgs(int argc, char* argv[], CliOptions& opts) {
@@ -53,6 +54,9 @@ bool parseCliArgs(int argc, char* argv[], CliOptions& opts) {
             opts.target = argv[++i];
         } else if ((arg == "-o" || arg == "--output") && i + 1 < argc) {
             opts.outputPath = argv[++i];
+        } else if (arg == "--link" && i + 1 < argc) {
+            if (!opts.extraLinkArgs.empty()) opts.extraLinkArgs += " ";
+            opts.extraLinkArgs += argv[++i];
         } else if (arg == "--explain") {
  opts.explainOwnership = true;
  } else if (arg == "--fix") {
@@ -542,7 +546,48 @@ int main(int argc, char* argv[]) {
     }
 
     try {
-        std::string sourceCode = readFileContents(opts.inputPath);
+        std::string sourceCode;
+        {
+            std::unordered_set<std::string> _impDone, _impActive;
+            std::function<bool(const std::string&, std::string&)> _expandImp =
+                [&](const std::string& fp, std::string& out) -> bool {
+                std::error_code _ec;
+                auto _ap = std::filesystem::weakly_canonical(std::filesystem::path(fp), _ec);
+                std::string _key = _ec ? fp : _ap.string();
+                if (_impActive.count(_key)) {
+                    throw std::runtime_error("Circular import detected: " + fp);
+                }
+                if (_impDone.count(_key)) return true;
+                std::string _txt = readFileContents(fp);
+                _impActive.insert(_key);
+                std::filesystem::path _base = std::filesystem::path(fp).parent_path();
+                std::istringstream _iss(_txt);
+                std::string _ln;
+                while (std::getline(_iss, _ln)) {
+                    size_t _p = 0;
+                    while (_p < _ln.size() && (_ln[_p] == ' ' || _ln[_p] == '\t')) ++_p;
+                    if (_ln.compare(_p, 7, "import ") == 0) {
+                        size_t _q1 = _ln.find('"', _p + 7);
+                        size_t _q2 = (_q1 != std::string::npos) ? _ln.find('"', _q1 + 1) : std::string::npos;
+                        if (_q1 != std::string::npos && _q2 != std::string::npos) {
+                            std::string _rel = _ln.substr(_q1 + 1, _q2 - _q1 - 1);
+                            std::filesystem::path _ip(_rel);
+                            if (_ip.is_relative() && !_base.empty() && !std::filesystem::exists(_ip, _ec)) {
+                                _ip = _base / _ip;
+                            }
+                            if (!_expandImp(_ip.string(), out)) return false;
+                            continue;
+                        }
+                    }
+                    out += _ln;
+                    out += '\n';
+                }
+                _impActive.erase(_key);
+                _impDone.insert(_key);
+                return true;
+            };
+            _expandImp(opts.inputPath, sourceCode);
+        }
 
         Lexer lexer(sourceCode, opts.inputPath);
         auto tokens = lexer.tokenize();
@@ -782,6 +827,9 @@ if (ownershipChecker.hasErrors()) {
         } else {
             compileCmd = "clang " + shellEscape(targetLlPath.string()) +
                          " -o " + shellEscape(exePath.string());
+ }
+ if (!opts.extraLinkArgs.empty()) {
+ compileCmd += " " + opts.extraLinkArgs;
         }
         const int compileResult = std::system(compileCmd.c_str());
         if (compileResult < 0) {

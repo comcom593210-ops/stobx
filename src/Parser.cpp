@@ -1036,6 +1036,10 @@ TypeSpec Parser::parseTypeSpec() {
     }
 
     if (match(TokenType::AMPERSAND)) {
+        if (!std::getenv("STOBX_LEGACY")) {
+            const Token _bt = previousToken();
+            addError(_bt.line, "[I010] legacy '&' / '&mut' / lifetime type is disabled — use Intent Ownership (read / edit / own)", &_bt);
+        }
         spec.pointerDepth = 1;
         if (peek().type == TokenType::LIFETIME) {
             spec.lifetime = std::string(lexeme(advance()));
@@ -1343,10 +1347,24 @@ std::unique_ptr<ASTNode> Parser::parsePrimary() {
         std::vector<std::unique_ptr<ParameterASTNode>> params;
         if (startTok.type == TokenType::PIPE) {
             while (peek().type != TokenType::PIPE && peek().type != TokenType::END_OF_FILE) {
+                std::string cIntent;
+                {
+                    std::string _clw = std::string(lexeme(peek()));
+                    if ((_clw == "read" || _clw == "edit" || _clw == "own" || _clw == "auto" || _clw == "task" || _clw == "raw") &&
+                        peek(1).type == TokenType::IDENTIFIER) {
+                        cIntent = _clw;
+                        advance();
+                    }
+                }
                 const Token pTok = consume(TokenType::IDENTIFIER, "expected parameter name in closure");
-                TypeSpec pType("i32");
+                TypeSpec pType("i64");
                 if (match(TokenType::COLON)) {
                     pType = parseTypeSpec();
+                }
+                if (cIntent == "edit" && pType.pointerDepth == 0) {
+                    pType.pointerDepth = 1; pType.isMutable = true;
+                } else if (cIntent == "read" && pType.pointerDepth == 0) {
+                    pType.pointerDepth = 1; pType.isMutable = false;
                 }
                 if (pTok.length > 0) {
                     auto paramNode = std::make_unique<ParameterASTNode>(std::string(lexeme(pTok)), std::move(pType), false, false);
@@ -1357,9 +1375,11 @@ std::unique_ptr<ASTNode> Parser::parsePrimary() {
             }
             consume(TokenType::PIPE, "expected '|' to close closure parameters");
         }
-        TypeSpec retType("i32");
+        bool explicitClosureRet = false;
+        TypeSpec retType("i64");
         if (match(TokenType::ARROW)) {
             retType = parseTypeSpec();
+            explicitClosureRet = true;
         }
         std::vector<std::unique_ptr<ASTNode>> body;
         if (match(TokenType::LBRACE)) {
@@ -1375,6 +1395,38 @@ std::unique_ptr<ASTNode> Parser::parsePrimary() {
                 auto retNode = std::make_unique<ReturnASTNode>(std::move(expr));
                 retNode->span = es;
                 body.push_back(std::move(retNode));
+            }
+        }
+        if (!explicitClosureRet) {
+            bool hasRet = false;
+            for (const auto& _bs : body) {
+                if (auto* _rn = dynamic_cast<ReturnASTNode*>(_bs.get())) {
+                    if (_rn->value) {
+                        hasRet = true;
+                        if (auto* _bn = dynamic_cast<BinaryASTNode*>(_rn->value.get())) {
+                            if (_bn->op == "==" || _bn->op == "!=" || _bn->op == "<" || _bn->op == "<=" ||
+                                _bn->op == ">" || _bn->op == ">=" || _bn->op == "and" || _bn->op == "or") {
+                                retType = TypeSpec("bool");
+                            }
+                        }
+                    }
+                }
+            }
+            if (!hasRet) {
+                retType = TypeSpec("void");
+            } else if (retType.name != "bool" && !params.empty()) {
+                // Infer from first non-pointer numeric parameter type when all numeric params agree
+                std::string _inf;
+                for (const auto& _cp : params) {
+                    if (_cp && _cp->typeSpec.pointerDepth == 0) {
+                        const std::string& _pn = _cp->typeSpec.name;
+                        if (_pn == "i32" || _pn == "i64" || _pn == "u32" || _pn == "u64" || _pn == "f32" || _pn == "f64") {
+                            _inf = _pn;
+                            break;
+                        }
+                    }
+                }
+                if (!_inf.empty()) retType = TypeSpec(_inf);
             }
         }
         const std::string cName = "__closure_" + std::to_string(closureCounter_++);
@@ -1665,6 +1717,11 @@ std::unique_ptr<ASTNode> Parser::parseUnary() {
     if (match(TokenType::AMPERSAND)) {
         const Token opTok = previousToken();
         const bool isMutBorrow = match(TokenType::MUT);
+        if (!std::getenv("STOBX_LEGACY")) {
+            addError(opTok.line, isMutBorrow
+                ? "[I010] legacy '&mut' borrow is disabled — use 'edit' parameter + Auto-borrow"
+                : "[I010] legacy '&' borrow is disabled — use 'read' parameter + Auto-borrow", &opTok);
+        }
 
         auto operand = parseUnary();
         if (!operand) {
@@ -1683,6 +1740,9 @@ std::unique_ptr<ASTNode> Parser::parseUnary() {
             return nullptr;
         }
         const Span opSpan = operand->span;
+        if (!std::getenv("STOBX_LEGACY")) {
+            addError(opTok.line, "[I010] legacy '*' dereference is disabled in Intent Ownership mode", &opTok);
+        }
         auto node = std::make_unique<UnaryASTNode>("*", std::move(operand));
         node->span = Span::merge(tokenSpan(opTok), opSpan);
         return node;
@@ -2504,6 +2564,15 @@ std::unique_ptr<FunctionASTNode> Parser::parseFunction(bool isMethod, bool allow
     std::vector<std::unique_ptr<ParameterASTNode>> params;
     if (peek().type != TokenType::RPAREN) {
         do {
+            std::string intentKw;
+            {
+                std::string _lw = std::string(lexeme(peek()));
+                if ((_lw == "read" || _lw == "edit" || _lw == "own" || _lw == "auto" || _lw == "task" || _lw == "raw") &&
+                    peek(1).type == TokenType::IDENTIFIER) {
+                    intentKw = _lw;
+                    advance();
+                }
+            }
             bool paramMut = match(TokenType::MUT);
             if (peek().type == TokenType::SELF || (peek().type == TokenType::IDENTIFIER && lexeme(peek()) == "self")) {
                 const Token selfTok = advance();
@@ -2527,6 +2596,14 @@ std::unique_ptr<FunctionASTNode> Parser::parseFunction(bool isMethod, bool allow
             TypeSpec pType;
             if (match(TokenType::COLON)) {
                 pType = parseTypeSpec();
+            }
+            if (intentKw == "edit" && pType.pointerDepth == 0) {
+                pType.pointerDepth = 1;
+                pType.isMutable = true;
+                paramMut = true;
+            } else if (intentKw == "read" && pType.pointerDepth == 0) {
+                pType.pointerDepth = 1;
+                pType.isMutable = false;
             }
             auto pNode = std::make_unique<ParameterASTNode>(std::move(pName), std::move(pType), false, paramMut);
             pNode->span = Span::merge(tokenSpan(nameTok), tokenSpan(previousToken()));
