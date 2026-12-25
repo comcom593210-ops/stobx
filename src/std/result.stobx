@@ -1,0 +1,57 @@
+// Stobx Standard Library: src/std/result.stobx
+// Safe Result & Option types using Stobx Intent Ownership (read / auto)
+
+struct ResultI64 {
+    ok: bool;
+    val: i64;
+    err_code: i64;
+}
+
+struct OptionI64 {
+    has_val: bool;
+    val: i64;
+}
+
+do ok_i64(auto val: i64) -> ResultI64 {
+    return ResultI64 { ok: true, val: val, err_code: 0 };
+}
+
+do err_i64(auto code: i64) -> ResultI64 {
+    return ResultI64 { ok: false, val: 0, err_code: code };
+}
+
+do res_is_ok(read r: ResultI64) -> bool {
+    return r.ok;
+}
+
+do res_is_err(read r: ResultI64) -> bool {
+    return r.ok == false;
+}
+
+do res_unwrap_or(read r: ResultI64, auto fallback: i64) -> i64 {
+    if (r.ok) { return r.val; }
+    return fallback;
+}
+
+do some_i64(auto val: i64) -> OptionI64 {
+    return OptionI64 { has_val: true, val: val };
+}
+
+do none_i64() -> OptionI64 {
+    return OptionI64 { has_val: false, val: 0 };
+}
+
+do opt_is_some(read o: OptionI64) -> bool {
+    return o.has_val;
+}
+
+do opt_unwrap_or(read o: OptionI64, auto fallback: i64) -> i64 {
+    if (o.has_val) { return o.val; }
+    return fallback;
+}
+
+do safe_div_i64(auto a: i64, auto b: i64) -> ResultI64 {
+    if (b == 0) { return err_i64(-1); }
+    return ok_i64(a / b);
+}
+

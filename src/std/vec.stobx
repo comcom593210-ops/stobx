@@ -1,0 +1,384 @@
+// =====================================================================
+// Stobx Standard Library: src/std/vec.stobx
+// Complete Game-Engine 2D/3D/4D Vector, Rect, Circle & Batch Library
+// Pure Intent Ownership (read / edit / auto) — Zero unsafe/extern/libm
+// Self-contained (no duplicate symbol conflict with std/math.stobx)
+// =====================================================================
+
+struct Vec2    { x: i64; y: i64; }
+struct Vec3    { x: i64; y: i64; z: i64; }
+struct Vec4    { x: i64; y: i64; z: i64; w: i64; }
+struct Vec2f   { x: f64; y: f64; }
+struct Vec3f   { x: f64; y: f64; z: f64; }
+struct Vec4f   { x: f64; y: f64; z: f64; w: f64; }
+struct Rect    { x: i64; y: i64; w: i64; h: i64; }
+struct Rectf   { x: f64; y: f64; w: f64; h: f64; }
+struct Circle  { x: i64; y: i64; r: i64; }
+struct Circlef { x: f64; y: f64; r: f64; }
+
+// ===================== Internal Self-Contained Helpers =====================
+do _vs_abs_i(auto a: i64) -> i64 { if (a < 0) { return 0 - a; } return a; }
+do _vs_min_i(auto a: i64, auto b: i64) -> i64 { if (a < b) { return a; } return b; }
+do _vs_max_i(auto a: i64, auto b: i64) -> i64 { if (a > b) { return a; } return b; }
+do _vs_clamp_i(auto v: i64, auto lo: i64, auto hi: i64) -> i64 {
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+do _vs_abs_f(auto a: f64) -> f64 { if (a < 0.0) { return 0.0 - a; } return a; }
+do _vs_min_f(auto a: f64, auto b: f64) -> f64 { if (a < b) { return a; } return b; }
+do _vs_max_f(auto a: f64, auto b: f64) -> f64 { if (a > b) { return a; } return b; }
+do _vs_clamp_f(auto v: f64, auto lo: f64, auto hi: f64) -> f64 {
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+do _vs_sqrt(auto x: f64) -> f64 {
+    if (x <= 0.0) { return 0.0; }
+    let mut g: f64 = x;
+    if (g < 1.0) { g = 1.0; }
+    let mut i: i64 = 0;
+    while (i < 24) { g = 0.5 * (g + x / g); i = i + 1; }
+    return g;
+}
+do _vs_sin(auto x: f64) -> f64 {
+    let pi: f64 = 3.14159265358979323846;
+    let tau: f64 = 6.28318530717958647692;
+    let mut a: f64 = x;
+    while (a > pi) { a = a - tau; }
+    while (a < 0.0 - pi) { a = a + tau; }
+    let a2: f64 = a * a;
+    let mut term: f64 = a;
+    let mut sum: f64 = a;
+    let mut i: i64 = 1;
+    while (i <= 9) {
+        let d: f64 = ((2 * i) * (2 * i + 1)) as f64;
+        term = (0.0 - term) * a2 / d;
+        sum = sum + term;
+        i = i + 1;
+    }
+    return sum;
+}
+do _vs_cos(auto x: f64) -> f64 { return _vs_sin(x + 1.57079632679489661923); }
+
+// ===================== 1. Vec2 (i64) =====================
+do vec2(auto x: i64, auto y: i64) -> Vec2 { return Vec2 { x: x, y: y }; }
+do vec2_zero() -> Vec2  { return Vec2 { x: 0, y: 0 }; }
+do vec2_one() -> Vec2   { return Vec2 { x: 1, y: 1 }; }
+do vec2_up() -> Vec2    { return Vec2 { x: 0, y: -1 }; }
+do vec2_down() -> Vec2  { return Vec2 { x: 0, y: 1 }; }
+do vec2_left() -> Vec2  { return Vec2 { x: -1, y: 0 }; }
+do vec2_right() -> Vec2 { return Vec2 { x: 1, y: 0 }; }
+
+do vec2_add(read a: Vec2, read b: Vec2) -> Vec2 { return Vec2 { x: a.x + b.x, y: a.y + b.y }; }
+do vec2_sub(read a: Vec2, read b: Vec2) -> Vec2 { return Vec2 { x: a.x - b.x, y: a.y - b.y }; }
+do vec2_mul(read a: Vec2, read b: Vec2) -> Vec2 { return Vec2 { x: a.x * b.x, y: a.y * b.y }; }
+do vec2_mul_scalar(read a: Vec2, auto s: i64) -> Vec2 { return Vec2 { x: a.x * s, y: a.y * s }; }
+do vec2_div_scalar(read a: Vec2, auto s: i64) -> Vec2 {
+    if (s == 0) { return Vec2 { x: 0, y: 0 }; }
+    return Vec2 { x: a.x / s, y: a.y / s };
+}
+do vec2_neg(read a: Vec2) -> Vec2 { return Vec2 { x: 0 - a.x, y: 0 - a.y }; }
+do vec2_abs(read a: Vec2) -> Vec2 { return Vec2 { x: _vs_abs_i(a.x), y: _vs_abs_i(a.y) }; }
+do vec2_min(read a: Vec2, read b: Vec2) -> Vec2 { return Vec2 { x: _vs_min_i(a.x, b.x), y: _vs_min_i(a.y, b.y) }; }
+do vec2_max(read a: Vec2, read b: Vec2) -> Vec2 { return Vec2 { x: _vs_max_i(a.x, b.x), y: _vs_max_i(a.y, b.y) }; }
+do vec2_dot(read a: Vec2, read b: Vec2) -> i64 { return a.x * b.x + a.y * b.y; }
+do vec2_cross(read a: Vec2, read b: Vec2) -> i64 { return a.x * b.y - a.y * b.x; }
+do vec2_len_sq(read a: Vec2) -> i64 { return a.x * a.x + a.y * a.y; }
+do vec2_dist_sq(read a: Vec2, read b: Vec2) -> i64 {
+    let dx: i64 = b.x - a.x;
+    let dy: i64 = b.y - a.y;
+    return dx * dx + dy * dy;
+}
+do vec2_manhattan(read a: Vec2, read b: Vec2) -> i64 { return _vs_abs_i(b.x - a.x) + _vs_abs_i(b.y - a.y); }
+do vec2_chebyshev(read a: Vec2, read b: Vec2) -> i64 { return _vs_max_i(_vs_abs_i(b.x - a.x), _vs_abs_i(b.y - a.y)); }
+do vec2_is_zero(read a: Vec2) -> bool { return a.x == 0 and a.y == 0; }
+do vec2_eq(read a: Vec2, read b: Vec2) -> bool { return a.x == b.x and a.y == b.y; }
+do vec2_perp_left(read a: Vec2) -> Vec2 { return Vec2 { x: 0 - a.y, y: a.x }; }
+do vec2_perp_right(read a: Vec2) -> Vec2 { return Vec2 { x: a.y, y: 0 - a.x }; }
+do vec2_reflect_x(read a: Vec2) -> Vec2 { return Vec2 { x: 0 - a.x, y: a.y }; }
+do vec2_reflect_y(read a: Vec2) -> Vec2 { return Vec2 { x: a.x, y: 0 - a.y }; }
+do vec2_swap_xy(read a: Vec2) -> Vec2 { return Vec2 { x: a.y, y: a.x }; }
+do vec2_lerp(read a: Vec2, read b: Vec2, auto t: i64, auto scale: i64) -> Vec2 {
+    if (scale == 0) { return Vec2 { x: a.x, y: a.y }; }
+    return Vec2 { x: a.x + ((b.x - a.x) * t) / scale, y: a.y + ((b.y - a.y) * t) / scale };
+}
+do vec2_in_rect(read p: Vec2, read r: Rect) -> bool {
+    return p.x >= r.x and p.x < r.x + r.w and p.y >= r.y and p.y < r.y + r.h;
+}
+do vec2_add_to(edit dst: Vec2, read src: Vec2) { dst.x = dst.x + src.x; dst.y = dst.y + src.y; }
+do vec2_sub_to(edit dst: Vec2, read src: Vec2) { dst.x = dst.x - src.x; dst.y = dst.y - src.y; }
+do vec2_scale_by(edit dst: Vec2, auto s: i64) { dst.x = dst.x * s; dst.y = dst.y * s; }
+do vec2_clamp_bounds(edit dst: Vec2, auto min_x: i64, auto max_x: i64, auto min_y: i64, auto max_y: i64) {
+    dst.x = _vs_clamp_i(dst.x, min_x, max_x);
+    dst.y = _vs_clamp_i(dst.y, min_y, max_y);
+}
+do vec2_move_toward(edit dst: Vec2, read target: Vec2, auto step: i64) {
+    let dx: i64 = target.x - dst.x;
+    let dy: i64 = target.y - dst.y;
+    let d: i64 = _vs_abs_i(dx) + _vs_abs_i(dy);
+    if (d <= step or d == 0) { dst.x = target.x; dst.y = target.y; return; }
+    dst.x = dst.x + (dx * step) / d;
+    dst.y = dst.y + (dy * step) / d;
+}
+
+// ===================== 2. Vec3 (i64) =====================
+do vec3(auto x: i64, auto y: i64, auto z: i64) -> Vec3 { return Vec3 { x: x, y: y, z: z }; }
+do vec3_zero() -> Vec3 { return Vec3 { x: 0, y: 0, z: 0 }; }
+do vec3_one() -> Vec3  { return Vec3 { x: 1, y: 1, z: 1 }; }
+do vec3_add(read a: Vec3, read b: Vec3) -> Vec3 { return Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }; }
+do vec3_sub(read a: Vec3, read b: Vec3) -> Vec3 { return Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }; }
+do vec3_mul(read a: Vec3, read b: Vec3) -> Vec3 { return Vec3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }; }
+do vec3_mul_scalar(read a: Vec3, auto s: i64) -> Vec3 { return Vec3 { x: a.x * s, y: a.y * s, z: a.z * s }; }
+do vec3_neg(read a: Vec3) -> Vec3 { return Vec3 { x: 0 - a.x, y: 0 - a.y, z: 0 - a.z }; }
+do vec3_abs(read a: Vec3) -> Vec3 { return Vec3 { x: _vs_abs_i(a.x), y: _vs_abs_i(a.y), z: _vs_abs_i(a.z) }; }
+do vec3_min(read a: Vec3, read b: Vec3) -> Vec3 {
+    return Vec3 { x: _vs_min_i(a.x, b.x), y: _vs_min_i(a.y, b.y), z: _vs_min_i(a.z, b.z) };
+}
+do vec3_max(read a: Vec3, read b: Vec3) -> Vec3 {
+    return Vec3 { x: _vs_max_i(a.x, b.x), y: _vs_max_i(a.y, b.y), z: _vs_max_i(a.z, b.z) };
+}
+do vec3_dot(read a: Vec3, read b: Vec3) -> i64 { return a.x * b.x + a.y * b.y + a.z * b.z; }
+do vec3_cross(read a: Vec3, read b: Vec3) -> Vec3 {
+    return Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x
+    };
+}
+do vec3_len_sq(read a: Vec3) -> i64 { return a.x * a.x + a.y * a.y + a.z * a.z; }
+do vec3_dist_sq(read a: Vec3, read b: Vec3) -> i64 {
+    let dx: i64 = b.x - a.x;
+    let dy: i64 = b.y - a.y;
+    let dz: i64 = b.z - a.z;
+    return dx * dx + dy * dy + dz * dz;
+}
+do vec3_manhattan(read a: Vec3, read b: Vec3) -> i64 {
+    return _vs_abs_i(b.x - a.x) + _vs_abs_i(b.y - a.y) + _vs_abs_i(b.z - a.z);
+}
+do vec3_eq(read a: Vec3, read b: Vec3) -> bool { return a.x == b.x and a.y == b.y and a.z == b.z; }
+do vec3_is_zero(read a: Vec3) -> bool { return a.x == 0 and a.y == 0 and a.z == 0; }
+do vec3_lerp(read a: Vec3, read b: Vec3, auto t: i64, auto scale: i64) -> Vec3 {
+    if (scale == 0) { return Vec3 { x: a.x, y: a.y, z: a.z }; }
+    return Vec3 {
+        x: a.x + ((b.x - a.x) * t) / scale,
+        y: a.y + ((b.y - a.y) * t) / scale,
+        z: a.z + ((b.z - a.z) * t) / scale
+    };
+}
+do vec3_add_to(edit dst: Vec3, read src: Vec3) { dst.x = dst.x + src.x; dst.y = dst.y + src.y; dst.z = dst.z + src.z; }
+do vec3_sub_to(edit dst: Vec3, read src: Vec3) { dst.x = dst.x - src.x; dst.y = dst.y - src.y; dst.z = dst.z - src.z; }
+do vec3_scale_by(edit dst: Vec3, auto s: i64) { dst.x = dst.x * s; dst.y = dst.y * s; dst.z = dst.z * s; }
+
+// ===================== 3. Vec4 (i64) =====================
+do vec4(auto x: i64, auto y: i64, auto z: i64, auto w: i64) -> Vec4 { return Vec4 { x: x, y: y, z: z, w: w }; }
+do vec4_zero() -> Vec4 { return Vec4 { x: 0, y: 0, z: 0, w: 0 }; }
+do vec4_add(read a: Vec4, read b: Vec4) -> Vec4 { return Vec4 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, w: a.w + b.w }; }
+do vec4_sub(read a: Vec4, read b: Vec4) -> Vec4 { return Vec4 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z, w: a.w - b.w }; }
+do vec4_mul_scalar(read a: Vec4, auto s: i64) -> Vec4 { return Vec4 { x: a.x * s, y: a.y * s, z: a.z * s, w: a.w * s }; }
+do vec4_dot(read a: Vec4, read b: Vec4) -> i64 { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
+do vec4_len_sq(read a: Vec4) -> i64 { return a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w; }
+do vec4_eq(read a: Vec4, read b: Vec4) -> bool { return a.x == b.x and a.y == b.y and a.z == b.z and a.w == b.w; }
+
+// ===================== 4. Vec2f (f64) =====================
+do vec2f(auto x: f64, auto y: f64) -> Vec2f { return Vec2f { x: x, y: y }; }
+do vec2f_zero() -> Vec2f  { return Vec2f { x: 0.0, y: 0.0 }; }
+do vec2f_one() -> Vec2f   { return Vec2f { x: 1.0, y: 1.0 }; }
+do vec2f_add(read a: Vec2f, read b: Vec2f) -> Vec2f { return Vec2f { x: a.x + b.x, y: a.y + b.y }; }
+do vec2f_sub(read a: Vec2f, read b: Vec2f) -> Vec2f { return Vec2f { x: a.x - b.x, y: a.y - b.y }; }
+do vec2f_mul(read a: Vec2f, read b: Vec2f) -> Vec2f { return Vec2f { x: a.x * b.x, y: a.y * b.y }; }
+do vec2f_scale(read a: Vec2f, auto s: f64) -> Vec2f { return Vec2f { x: a.x * s, y: a.y * s }; }
+do vec2f_neg(read a: Vec2f) -> Vec2f { return Vec2f { x: 0.0 - a.x, y: 0.0 - a.y }; }
+do vec2f_dot(read a: Vec2f, read b: Vec2f) -> f64 { return a.x * b.x + a.y * b.y; }
+do vec2f_cross(read a: Vec2f, read b: Vec2f) -> f64 { return a.x * b.y - a.y * b.x; }
+do vec2f_len_sq(read a: Vec2f) -> f64 { return a.x * a.x + a.y * a.y; }
+do vec2f_len(read a: Vec2f) -> f64 { return _vs_sqrt(vec2f_len_sq(a)); }
+do vec2f_dist_sq(read a: Vec2f, read b: Vec2f) -> f64 {
+    let dx: f64 = b.x - a.x;
+    let dy: f64 = b.y - a.y;
+    return dx * dx + dy * dy;
+}
+do vec2f_dist(read a: Vec2f, read b: Vec2f) -> f64 { return _vs_sqrt(vec2f_dist_sq(a, b)); }
+do vec2f_normalize(read a: Vec2f) -> Vec2f {
+    let l: f64 = vec2f_len(a);
+    if (l < 0.000000001) { return vec2f_zero(); }
+    return Vec2f { x: a.x / l, y: a.y / l };
+}
+do vec2f_lerp(read a: Vec2f, read b: Vec2f, auto t: f64) -> Vec2f {
+    return Vec2f { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
+}
+do vec2f_perp_left(read a: Vec2f) -> Vec2f { return Vec2f { x: 0.0 - a.y, y: a.x }; }
+do vec2f_perp_right(read a: Vec2f) -> Vec2f { return Vec2f { x: a.y, y: 0.0 - a.x }; }
+do vec2f_rotate(read a: Vec2f, auto rad: f64) -> Vec2f {
+    let c: f64 = _vs_cos(rad);
+    let s: f64 = _vs_sin(rad);
+    return Vec2f { x: a.x * c - a.y * s, y: a.x * s + a.y * c };
+}
+do vec2f_reflect(read v: Vec2f, read n: Vec2f) -> Vec2f {
+    let d: f64 = 2.0 * vec2f_dot(v, n);
+    return Vec2f { x: v.x - d * n.x, y: v.y - d * n.y };
+}
+do vec2f_project(read a: Vec2f, read onto: Vec2f) -> Vec2f {
+    let denom: f64 = vec2f_len_sq(onto);
+    if (denom < 0.000000001) { return vec2f_zero(); }
+    let s: f64 = vec2f_dot(a, onto) / denom;
+    return Vec2f { x: onto.x * s, y: onto.y * s };
+}
+do vec2f_clamp_len(read a: Vec2f, auto max_len: f64) -> Vec2f {
+    let l: f64 = vec2f_len(a);
+    if (l <= max_len or l < 0.000000001) { return Vec2f { x: a.x, y: a.y }; }
+    let s: f64 = max_len / l;
+    return Vec2f { x: a.x * s, y: a.y * s };
+}
+do vec2f_eq_eps(read a: Vec2f, read b: Vec2f, auto eps: f64) -> bool {
+    return _vs_abs_f(a.x - b.x) <= eps and _vs_abs_f(a.y - b.y) <= eps;
+}
+do vec2f_add_to(edit dst: Vec2f, read src: Vec2f) { dst.x = dst.x + src.x; dst.y = dst.y + src.y; }
+do vec2f_sub_to(edit dst: Vec2f, read src: Vec2f) { dst.x = dst.x - src.x; dst.y = dst.y - src.y; }
+do vec2f_scale_by(edit dst: Vec2f, auto s: f64) { dst.x = dst.x * s; dst.y = dst.y * s; }
+do vec2f_normalize_inplace(edit dst: Vec2f) {
+    let l: f64 = vec2f_len(dst);
+    if (l < 0.000000001) { dst.x = 0.0; dst.y = 0.0; return; }
+    dst.x = dst.x / l;
+    dst.y = dst.y / l;
+}
+
+// ===================== 5. Vec3f (f64) =====================
+do vec3f(auto x: f64, auto y: f64, auto z: f64) -> Vec3f { return Vec3f { x: x, y: y, z: z }; }
+do vec3f_zero() -> Vec3f { return Vec3f { x: 0.0, y: 0.0, z: 0.0 }; }
+do vec3f_add(read a: Vec3f, read b: Vec3f) -> Vec3f { return Vec3f { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }; }
+do vec3f_sub(read a: Vec3f, read b: Vec3f) -> Vec3f { return Vec3f { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }; }
+do vec3f_scale(read a: Vec3f, auto s: f64) -> Vec3f { return Vec3f { x: a.x * s, y: a.y * s, z: a.z * s }; }
+do vec3f_dot(read a: Vec3f, read b: Vec3f) -> f64 { return a.x * b.x + a.y * b.y + a.z * b.z; }
+do vec3f_cross(read a: Vec3f, read b: Vec3f) -> Vec3f {
+    return Vec3f {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x
+    };
+}
+do vec3f_len_sq(read a: Vec3f) -> f64 { return a.x * a.x + a.y * a.y + a.z * a.z; }
+do vec3f_len(read a: Vec3f) -> f64 { return _vs_sqrt(vec3f_len_sq(a)); }
+do vec3f_dist(read a: Vec3f, read b: Vec3f) -> f64 {
+    let dx: f64 = b.x - a.x;
+    let dy: f64 = b.y - a.y;
+    let dz: f64 = b.z - a.z;
+    return _vs_sqrt(dx * dx + dy * dy + dz * dz);
+}
+do vec3f_normalize(read a: Vec3f) -> Vec3f {
+    let l: f64 = vec3f_len(a);
+    if (l < 0.000000001) { return vec3f_zero(); }
+    return Vec3f { x: a.x / l, y: a.y / l, z: a.z / l };
+}
+do vec3f_lerp(read a: Vec3f, read b: Vec3f, auto t: f64) -> Vec3f {
+    return Vec3f { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t };
+}
+do vec3f_reflect(read v: Vec3f, read n: Vec3f) -> Vec3f {
+    let d: f64 = 2.0 * vec3f_dot(v, n);
+    return Vec3f { x: v.x - d * n.x, y: v.y - d * n.y, z: v.z - d * n.z };
+}
+do vec3f_add_to(edit dst: Vec3f, read src: Vec3f) { dst.x = dst.x + src.x; dst.y = dst.y + src.y; dst.z = dst.z + src.z; }
+do vec3f_scale_by(edit dst: Vec3f, auto s: f64) { dst.x = dst.x * s; dst.y = dst.y * s; dst.z = dst.z * s; }
+
+// ===================== 6. Vec4f (f64) =====================
+do vec4f(auto x: f64, auto y: f64, auto z: f64, auto w: f64) -> Vec4f { return Vec4f { x: x, y: y, z: z, w: w }; }
+do vec4f_dot(read a: Vec4f, read b: Vec4f) -> f64 { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
+do vec4f_len_sq(read a: Vec4f) -> f64 { return a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w; }
+do vec4f_len(read a: Vec4f) -> f64 { return _vs_sqrt(vec4f_len_sq(a)); }
+do vec4f_lerp(read a: Vec4f, read b: Vec4f, auto t: f64) -> Vec4f {
+    return Vec4f { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t, w: a.w + (b.w - a.w) * t };
+}
+
+// ===================== 7. Rect (i64) & Rectf (f64) =====================
+do rect_new(auto x: i64, auto y: i64, auto w: i64, auto h: i64) -> Rect { return Rect { x: x, y: y, w: w, h: h }; }
+do rect_area(read r: Rect) -> i64 { return r.w * r.h; }
+do rect_perimeter(read r: Rect) -> i64 { return 2 * (r.w + r.h); }
+do rect_left(read r: Rect) -> i64 { return r.x; }
+do rect_right(read r: Rect) -> i64 { return r.x + r.w; }
+do rect_top(read r: Rect) -> i64 { return r.y; }
+do rect_bottom(read r: Rect) -> i64 { return r.y + r.h; }
+do rect_center(read r: Rect) -> Vec2 { return Vec2 { x: r.x + r.w / 2, y: r.y + r.h / 2 }; }
+do rect_contains(read r: Rect, read p: Vec2) -> bool {
+    return p.x >= r.x and p.x < r.x + r.w and p.y >= r.y and p.y < r.y + r.h;
+}
+do rect_intersects(read a: Rect, read b: Rect) -> bool {
+    return a.x < b.x + b.w and a.x + a.w > b.x and a.y < b.y + b.h and a.y + a.h > b.y;
+}
+do rect_intersection_area(read a: Rect, read b: Rect) -> i64 {
+    let x1: i64 = _vs_max_i(a.x, b.x);
+    let y1: i64 = _vs_max_i(a.y, b.y);
+    let x2: i64 = _vs_min_i(a.x + a.w, b.x + b.w);
+    let y2: i64 = _vs_min_i(a.y + a.h, b.y + b.h);
+    if (x2 <= x1 or y2 <= y1) { return 0; }
+    return (x2 - x1) * (y2 - y1);
+}
+do rect_merge(read a: Rect, read b: Rect) -> Rect {
+    let x1: i64 = _vs_min_i(a.x, b.x);
+    let y1: i64 = _vs_min_i(a.y, b.y);
+    let x2: i64 = _vs_max_i(a.x + a.w, b.x + b.w);
+    let y2: i64 = _vs_max_i(a.y + a.h, b.y + b.h);
+    return Rect { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
+}
+do rect_expand(read r: Rect, auto pad: i64) -> Rect {
+    return Rect { x: r.x - pad, y: r.y - pad, w: r.w + pad * 2, h: r.h + pad * 2 };
+}
+do rect_translate(edit r: Rect, read d: Vec2) { r.x = r.x + d.x; r.y = r.y + d.y; }
+
+do rectf_new(auto x: f64, auto y: f64, auto w: f64, auto h: f64) -> Rectf { return Rectf { x: x, y: y, w: w, h: h }; }
+do rectf_area(read r: Rectf) -> f64 { return r.w * r.h; }
+do rectf_intersects(read a: Rectf, read b: Rectf) -> bool {
+    return a.x < b.x + b.w and a.x + a.w > b.x and a.y < b.y + b.h and a.y + a.h > b.y;
+}
+
+// ===================== 8. Circle (i64) & Circlef (f64) =====================
+do circle_new(auto x: i64, auto y: i64, auto r: i64) -> Circle { return Circle { x: x, y: y, r: r }; }
+do circle_contains(read c: Circle, read p: Vec2) -> bool {
+    let dx: i64 = p.x - c.x;
+    let dy: i64 = p.y - c.y;
+    return dx * dx + dy * dy <= c.r * c.r;
+}
+do circle_intersects(read a: Circle, read b: Circle) -> bool {
+    let dx: i64 = b.x - a.x;
+    let dy: i64 = b.y - a.y;
+    let rs: i64 = a.r + b.r;
+    return dx * dx + dy * dy <= rs * rs;
+}
+do circle_intersects_rect(read c: Circle, read r: Rect) -> bool {
+    let cx: i64 = _vs_clamp_i(c.x, r.x, r.x + r.w);
+    let cy: i64 = _vs_clamp_i(c.y, r.y, r.y + r.h);
+    let dx: i64 = c.x - cx;
+    let dy: i64 = c.y - cy;
+    return dx * dx + dy * dy <= c.r * c.r;
+}
+
+do circlef_new(auto x: f64, auto y: f64, auto r: f64) -> Circlef { return Circlef { x: x, y: y, r: r }; }
+do circlef_area(read c: Circlef) -> f64 { return 3.14159265358979323846 * c.r * c.r; }
+do circlef_circum(read c: Circlef) -> f64 { return 6.28318530717958647692 * c.r; }
+do circlef_intersects(read a: Circlef, read b: Circlef) -> bool {
+    let dx: f64 = b.x - a.x;
+    let dy: f64 = b.y - a.y;
+    let rs: f64 = a.r + b.r;
+    return dx * dx + dy * dy <= rs * rs;
+}
+
+// ===================== 9. Batch List<Vec2> Helpers =====================
+do vec2_list_sum(read pts: List<Vec2>) -> Vec2 {
+    let mut s: Vec2 = vec2_zero();
+    let n: i64 = pts.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        s.x = s.x + pts[i].x;
+        s.y = s.y + pts[i].y;
+        i = i + 1;
+    }
+    return s;
+}
+do vec2_list_translate(edit pts: List<Vec2>, read delta: Vec2) {
+    let n: i64 = pts.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        pts[i].x = pts[i].x + delta.x;
+        pts[i].y = pts[i].y + delta.y;
+        i = i + 1;
+    }
+}

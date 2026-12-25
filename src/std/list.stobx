@@ -1,0 +1,1065 @@
+// =====================================================================
+// Stobx Standard Library: src/std/list.stobx
+// Complete Production Collections & Algorithms Library
+// Pure Intent Ownership (read / edit / own / auto) — Zero unsafe/extern
+// Sections:
+//   1. Constructors & Builders     6. Set Operations
+//   2. Accessors & Queries         7. Stack & Queue Helpers
+//   3. In-Place Mutators (edit)    8. Vector / Dot Operations
+//   4. Transforms & Filtering      9. List<i32> Mirror Suite
+//   5. Sorting & Searching        10. List<f64> Mirror Suite
+// =====================================================================
+
+// ===================== 1. Constructors & Builders =====================
+do list_i64_new() -> List<i64> {
+    let v: List<i64> = List::new();
+    return v;
+}
+
+do list_i64_repeat(auto n: i64, auto val: i64) -> List<i64> {
+    let mut v: List<i64> = List::new();
+    let mut i: i64 = 0;
+    while (i < n) {
+        v.push(val);
+        i = i + 1;
+    }
+    return v;
+}
+
+do list_i64_range(auto start: i64, auto end_excl: i64) -> List<i64> {
+    let mut v: List<i64> = List::new();
+    let mut i: i64 = start;
+    while (i < end_excl) {
+        v.push(i);
+        i = i + 1;
+    }
+    return v;
+}
+
+do list_i64_range_step(auto start: i64, auto end_excl: i64, auto step: i64) -> List<i64> {
+    let mut v: List<i64> = List::new();
+    if (step == 0) { return v; }
+    let mut i: i64 = start;
+    if (step > 0) {
+        while (i < end_excl) {
+            v.push(i);
+            i = i + step;
+        }
+    } else {
+        while (i > end_excl) {
+            v.push(i);
+            i = i + step;
+        }
+    }
+    return v;
+}
+
+do list_i64_clone(read src: List<i64>) -> List<i64> {
+    let mut out: List<i64> = List::new();
+    let n: i64 = src.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        out.push(src[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+do list_i64_from_squares(auto n: i64) -> List<i64> {
+    let mut v: List<i64> = List::new();
+    let mut i: i64 = 0;
+    while (i < n) {
+        v.push(i * i);
+        i = i + 1;
+    }
+    return v;
+}
+
+do list_i64_from_fib(auto n: i64) -> List<i64> {
+    let mut v: List<i64> = List::new();
+    if (n <= 0) { return v; }
+    v.push(0);
+    if (n == 1) { return v; }
+    v.push(1);
+    let mut i: i64 = 2;
+    while (i < n) {
+        v.push(v[i - 1] + v[i - 2]);
+        i = i + 1;
+    }
+    return v;
+}
+
+do list_i64_from_primes(auto limit: i64) -> List<i64> {
+    let mut out: List<i64> = List::new();
+    let mut cand: i64 = 2;
+    while (cand <= limit) {
+        let mut prime: bool = true;
+        let mut d: i64 = 2;
+        while (d * d <= cand and prime) {
+            if ((cand % d) == 0) { prime = false; }
+            d = d + 1;
+        }
+        if (prime) { out.push(cand); }
+        cand = cand + 1;
+    }
+    return out;
+}
+
+// ===================== 2. Accessors & Queries (read) =====================
+do list_is_empty(read v: List<i64>) -> bool { return (v.len() as i64) == 0; }
+do list_len(read v: List<i64>) -> i64 { return v.len() as i64; }
+do list_first(read v: List<i64>) -> i64 { return v[0]; }
+do list_last(read v: List<i64>) -> i64 { return v[(v.len() as i64) - 1]; }
+
+do list_get_or(read v: List<i64>, auto idx: i64, auto fallback: i64) -> i64 {
+    if (idx < 0 or idx >= (v.len() as i64)) { return fallback; }
+    return v[idx];
+}
+
+do list_sum(read v: List<i64>) -> i64 {
+    let mut s: i64 = 0;
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        s = s + v[i];
+        i = i + 1;
+    }
+    return s;
+}
+
+do list_prod(read v: List<i64>) -> i64 {
+    let n: i64 = v.len() as i64;
+    if (n == 0) { return 0; }
+    let mut p: i64 = 1;
+    let mut i: i64 = 0;
+    while (i < n) {
+        p = p * v[i];
+        i = i + 1;
+    }
+    return p;
+}
+
+do list_min(read v: List<i64>) -> i64 {
+    let mut m: i64 = v[0];
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 1;
+    while (i < n) {
+        if (v[i] < m) { m = v[i]; }
+        i = i + 1;
+    }
+    return m;
+}
+
+do list_max(read v: List<i64>) -> i64 {
+    let mut m: i64 = v[0];
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 1;
+    while (i < n) {
+        if (v[i] > m) { m = v[i]; }
+        i = i + 1;
+    }
+    return m;
+}
+
+do list_argmin(read v: List<i64>) -> i64 {
+    let n: i64 = v.len() as i64;
+    if (n == 0) { return -1; }
+    let mut best_i: i64 = 0;
+    let mut best_v: i64 = v[0];
+    let mut i: i64 = 1;
+    while (i < n) {
+        if (v[i] < best_v) { best_v = v[i]; best_i = i; }
+        i = i + 1;
+    }
+    return best_i;
+}
+
+do list_argmax(read v: List<i64>) -> i64 {
+    let n: i64 = v.len() as i64;
+    if (n == 0) { return -1; }
+    let mut best_i: i64 = 0;
+    let mut best_v: i64 = v[0];
+    let mut i: i64 = 1;
+    while (i < n) {
+        if (v[i] > best_v) { best_v = v[i]; best_i = i; }
+        i = i + 1;
+    }
+    return best_i;
+}
+
+do list_mean_i64(read v: List<i64>) -> i64 {
+    let n: i64 = v.len() as i64;
+    if (n == 0) { return 0; }
+    return list_sum(v) / n;
+}
+
+do list_range_span(read v: List<i64>) -> i64 {
+    if ((v.len() as i64) == 0) { return 0; }
+    return list_max(v) - list_min(v);
+}
+
+do list_contains(read v: List<i64>, auto target: i64) -> bool {
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        if (v[i] == target) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+do list_index_of(read v: List<i64>, auto target: i64) -> i64 {
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        if (v[i] == target) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+do list_last_index_of(read v: List<i64>, auto target: i64) -> i64 {
+    let mut i: i64 = (v.len() as i64) - 1;
+    while (i >= 0) {
+        if (v[i] == target) { return i; }
+        i = i - 1;
+    }
+    return -1;
+}
+
+do list_count_eq(read v: List<i64>, auto target: i64) -> i64 {
+    let mut c: i64 = 0;
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        if (v[i] == target) { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}
+
+do list_count_gt(read v: List<i64>, auto thresh: i64) -> i64 {
+    let mut c: i64 = 0;
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        if (v[i] > thresh) { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}
+
+do list_count_lt(read v: List<i64>, auto thresh: i64) -> i64 {
+    let mut c: i64 = 0;
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        if (v[i] < thresh) { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}
+
+do list_count_between(read v: List<i64>, auto lo: i64, auto hi: i64) -> i64 {
+    let mut c: i64 = 0;
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        if (v[i] >= lo and v[i] <= hi) { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}
+
+do list_count_even(read v: List<i64>) -> i64 {
+    let mut c: i64 = 0;
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        if ((v[i] % 2) == 0) { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}
+
+do list_count_odd(read v: List<i64>) -> i64 {
+    return (v.len() as i64) - list_count_even(v);
+}
+
+do list_all_pos(read v: List<i64>) -> bool {
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        if (v[i] <= 0) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+do list_any_neg(read v: List<i64>) -> bool {
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        if (v[i] < 0) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+do list_equals(read a: List<i64>, read b: List<i64>) -> bool {
+    let n: i64 = a.len() as i64;
+    if (n != (b.len() as i64)) { return false; }
+    let mut i: i64 = 0;
+    while (i < n) {
+        if (a[i] != b[i]) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+do list_is_sorted(read v: List<i64>) -> bool {
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 1;
+    while (i < n) {
+        if (v[i] < v[i - 1]) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+do list_is_sorted_desc(read v: List<i64>) -> bool {
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 1;
+    while (i < n) {
+        if (v[i] > v[i - 1]) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+do list_is_palindrome(read v: List<i64>) -> bool {
+    let mut l: i64 = 0;
+    let mut r: i64 = (v.len() as i64) - 1;
+    while (l < r) {
+        if (v[l] != v[r]) { return false; }
+        l = l + 1;
+        r = r - 1;
+    }
+    return true;
+}
+
+// ===================== 3. In-Place Mutators (edit) =====================
+do list_fill(edit v: List<i64>, auto n: i64, auto val: i64) {
+    let mut i: i64 = 0;
+    while (i < n) {
+        v.push(val);
+        i = i + 1;
+    }
+}
+
+do list_set_all(edit v: List<i64>, auto val: i64) {
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        v[i] = val;
+        i = i + 1;
+    }
+}
+
+do list_swap(edit v: List<i64>, auto i: i64, auto j: i64) {
+    let tmp: i64 = v[i];
+    v[i] = v[j];
+    v[j] = tmp;
+}
+
+do list_reverse(edit v: List<i64>) {
+    let mut l: i64 = 0;
+    let mut r: i64 = (v.len() as i64) - 1;
+    while (l < r) {
+        list_swap(v, l, r);
+        l = l + 1;
+        r = r - 1;
+    }
+}
+
+do list_reverse_range(edit v: List<i64>, auto lo: i64, auto hi_incl: i64) {
+    let mut l: i64 = lo;
+    let mut r: i64 = hi_incl;
+    while (l < r) {
+        list_swap(v, l, r);
+        l = l + 1;
+        r = r - 1;
+    }
+}
+
+do list_rotate_left(edit v: List<i64>, auto k: i64) {
+    let n: i64 = v.len() as i64;
+    if (n <= 1) { return; }
+    let mut s: i64 = k % n;
+    if (s < 0) { s = s + n; }
+    if (s == 0) { return; }
+    list_reverse_range(v, 0, s - 1);
+    list_reverse_range(v, s, n - 1);
+    list_reverse_range(v, 0, n - 1);
+}
+
+do list_rotate_right(edit v: List<i64>, auto k: i64) {
+    let n: i64 = v.len() as i64;
+    if (n <= 1) { return; }
+    list_rotate_left(v, n - (k % n));
+}
+
+do list_add_all(edit v: List<i64>, auto delta: i64) {
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        v[i] = v[i] + delta;
+        i = i + 1;
+    }
+}
+
+do list_mul_all(edit v: List<i64>, auto factor: i64) {
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        v[i] = v[i] * factor;
+        i = i + 1;
+    }
+}
+
+do list_clamp_all(edit v: List<i64>, auto lo: i64, auto hi: i64) {
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        if (v[i] < lo) { v[i] = lo; }
+        else if (v[i] > hi) { v[i] = hi; }
+        i = i + 1;
+    }
+}
+
+do list_abs_all(edit v: List<i64>) {
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        if (v[i] < 0) { v[i] = 0 - v[i]; }
+        i = i + 1;
+    }
+}
+
+do list_negate_all(edit v: List<i64>) {
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        v[i] = 0 - v[i];
+        i = i + 1;
+    }
+}
+
+do list_replace_all(edit v: List<i64>, auto old_val: i64, auto new_val: i64) -> i64 {
+    let mut c: i64 = 0;
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        if (v[i] == old_val) { v[i] = new_val; c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}
+
+do list_insert_at(edit v: List<i64>, auto idx: i64, auto val: i64) {
+    let n: i64 = v.len() as i64;
+    v.push(val);
+    let mut i: i64 = n;
+    while (i > idx) {
+        v[i] = v[i - 1];
+        i = i - 1;
+    }
+    if (idx <= n) { v[idx] = val; }
+}
+
+do list_prefix_sums_inplace(edit v: List<i64>) {
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 1;
+    while (i < n) {
+        v[i] = v[i] + v[i - 1];
+        i = i + 1;
+    }
+}
+
+do list_shuffle_lcg(edit v: List<i64>, auto seed: i64) {
+    let n: i64 = v.len() as i64;
+    if (n <= 1) { return; }
+    let mut s: i64 = seed;
+    if (s <= 0) { s = 1234567; }
+    let mut i: i64 = n - 1;
+    while (i > 0) {
+        s = ((s % 1000000) * 1664525 + 1013904223) % 2147483647;
+        if (s < 0) { s = 0 - s; }
+        let j: i64 = s % (i + 1);
+        list_swap(v, i, j);
+        i = i - 1;
+    }
+}
+
+// ===================== 4. Transforms & Filtering =====================
+do list_clear(own v: List<i64>) -> List<i64> {
+    let empty: List<i64> = List::new();
+    return empty;
+}
+
+do list_remove_at(own v: List<i64>, auto idx: i64) -> List<i64> {
+    let mut out: List<i64> = List::new();
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        if (i != idx) { out.push(v[i]); }
+        i = i + 1;
+    }
+    return out;
+}
+
+do list_remove_first(own v: List<i64>) -> List<i64> {
+    return list_remove_at(v, 0);
+}
+
+do list_remove_last(own v: List<i64>) -> List<i64> {
+    let n: i64 = v.len() as i64;
+    if (n == 0) { return v; }
+    return list_remove_at(v, n - 1);
+}
+
+do list_remove_value(own v: List<i64>, auto target: i64) -> List<i64> {
+    let mut out: List<i64> = List::new();
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        if (v[i] != target) { out.push(v[i]); }
+        i = i + 1;
+    }
+    return out;
+}
+
+do list_slice(read v: List<i64>, auto start: i64, auto end_excl: i64) -> List<i64> {
+    let mut out: List<i64> = List::new();
+    let n: i64 = v.len() as i64;
+    let mut s: i64 = start;
+    let mut e: i64 = end_excl;
+    if (s < 0) { s = 0; }
+    if (e > n) { e = n; }
+    let mut i: i64 = s;
+    while (i < e) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+do list_take(read v: List<i64>, auto count: i64) -> List<i64> {
+    return list_slice(v, 0, count);
+}
+
+do list_skip(read v: List<i64>, auto count: i64) -> List<i64> {
+    return list_slice(v, count, v.len() as i64);
+}
+
+do list_concat(read a: List<i64>, read b: List<i64>) -> List<i64> {
+    let mut out: List<i64> = List::new();
+    let na: i64 = a.len() as i64;
+    let nb: i64 = b.len() as i64;
+    let mut i: i64 = 0;
+    while (i < na) { out.push(a[i]); i = i + 1; }
+    i = 0;
+    while (i < nb) { out.push(b[i]); i = i + 1; }
+    return out;
+}
+
+do list_dedup_sorted(read v: List<i64>) -> List<i64> {
+    let mut out: List<i64> = List::new();
+    let n: i64 = v.len() as i64;
+    if (n == 0) { return out; }
+    out.push(v[0]);
+    let mut i: i64 = 1;
+    while (i < n) {
+        if (v[i] != v[i - 1]) { out.push(v[i]); }
+        i = i + 1;
+    }
+    return out;
+}
+
+do list_unique(read v: List<i64>) -> List<i64> {
+    let mut out: List<i64> = List::new();
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        if (list_contains(out, v[i]) == false) {
+            out.push(v[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+do list_filter_gt(read v: List<i64>, auto thresh: i64) -> List<i64> {
+    let mut out: List<i64> = List::new();
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        if (v[i] > thresh) { out.push(v[i]); }
+        i = i + 1;
+    }
+    return out;
+}
+
+do list_filter_lt(read v: List<i64>, auto thresh: i64) -> List<i64> {
+    let mut out: List<i64> = List::new();
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        if (v[i] < thresh) { out.push(v[i]); }
+        i = i + 1;
+    }
+    return out;
+}
+
+do list_filter_even(read v: List<i64>) -> List<i64> {
+    let mut out: List<i64> = List::new();
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        if ((v[i] % 2) == 0) { out.push(v[i]); }
+        i = i + 1;
+    }
+    return out;
+}
+
+do list_filter_odd(read v: List<i64>) -> List<i64> {
+    let mut out: List<i64> = List::new();
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        if ((v[i] % 2) != 0) { out.push(v[i]); }
+        i = i + 1;
+    }
+    return out;
+}
+
+do list_filter_range(read v: List<i64>, auto lo: i64, auto hi: i64) -> List<i64> {
+    let mut out: List<i64> = List::new();
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        if (v[i] >= lo and v[i] <= hi) { out.push(v[i]); }
+        i = i + 1;
+    }
+    return out;
+}
+
+do list_map_add(read v: List<i64>, auto d: i64) -> List<i64> {
+    let mut out: List<i64> = List::new();
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) { out.push(v[i] + d); i = i + 1; }
+    return out;
+}
+
+do list_map_mul(read v: List<i64>, auto k: i64) -> List<i64> {
+    let mut out: List<i64> = List::new();
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) { out.push(v[i] * k); i = i + 1; }
+    return out;
+}
+
+do list_map_square(read v: List<i64>) -> List<i64> {
+    let mut out: List<i64> = List::new();
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) { out.push(v[i] * v[i]); i = i + 1; }
+    return out;
+}
+
+do list_prefix_sums(read v: List<i64>) -> List<i64> {
+    let mut out: List<i64> = List::new();
+    let n: i64 = v.len() as i64;
+    let mut acc: i64 = 0;
+    let mut i: i64 = 0;
+    while (i < n) {
+        acc = acc + v[i];
+        out.push(acc);
+        i = i + 1;
+    }
+    return out;
+}
+
+do list_diffs(read v: List<i64>) -> List<i64> {
+    let mut out: List<i64> = List::new();
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 1;
+    while (i < n) {
+        out.push(v[i] - v[i - 1]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ===================== 5. Sorting & Searching =====================
+do list_insertion_sort(edit v: List<i64>) {
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 1;
+    while (i < n) {
+        let key: i64 = v[i];
+        let mut j: i64 = i - 1;
+        while (j >= 0 and v[j] > key) {
+            v[j + 1] = v[j];
+            j = j - 1;
+        }
+        v[j + 1] = key;
+        i = i + 1;
+    }
+}
+
+do list_selection_sort(edit v: List<i64>) {
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        let mut min_idx: i64 = i;
+        let mut j: i64 = i + 1;
+        while (j < n) {
+            if (v[j] < v[min_idx]) { min_idx = j; }
+            j = j + 1;
+        }
+        if (min_idx != i) { list_swap(v, i, min_idx); }
+        i = i + 1;
+    }
+}
+
+do list_bubble_sort(edit v: List<i64>) {
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        let mut swapped: bool = false;
+        let mut j: i64 = 0;
+        while (j < n - 1 - i) {
+            if (v[j] > v[j + 1]) {
+                list_swap(v, j, j + 1);
+                swapped = true;
+            }
+            j = j + 1;
+        }
+        if (swapped == false) { return; }
+        i = i + 1;
+    }
+}
+
+do list_sort_desc(edit v: List<i64>) {
+    list_insertion_sort(v);
+    list_reverse(v);
+}
+
+do list_binary_search(read v: List<i64>, auto target: i64) -> i64 {
+    let mut lo: i64 = 0;
+    let mut hi: i64 = (v.len() as i64) - 1;
+    while (lo <= hi) {
+        let mid: i64 = lo + (hi - lo) / 2;
+        if (v[mid] == target) { return mid; }
+        if (v[mid] < target) { lo = mid + 1; }
+        else { hi = mid - 1; }
+    }
+    return -1;
+}
+
+do list_lower_bound(read v: List<i64>, auto target: i64) -> i64 {
+    let mut lo: i64 = 0;
+    let mut hi: i64 = v.len() as i64;
+    while (lo < hi) {
+        let mid: i64 = lo + (hi - lo) / 2;
+        if (v[mid] < target) { lo = mid + 1; }
+        else { hi = mid; }
+    }
+    return lo;
+}
+
+do list_upper_bound(read v: List<i64>, auto target: i64) -> i64 {
+    let mut lo: i64 = 0;
+    let mut hi: i64 = v.len() as i64;
+    while (lo < hi) {
+        let mid: i64 = lo + (hi - lo) / 2;
+        if (v[mid] <= target) { lo = mid + 1; }
+        else { hi = mid; }
+    }
+    return lo;
+}
+
+do list_median_sorted(read v: List<i64>) -> i64 {
+    let n: i64 = v.len() as i64;
+    if (n == 0) { return 0; }
+    if ((n % 2) == 1) { return v[n / 2]; }
+    return (v[n / 2 - 1] + v[n / 2]) / 2;
+}
+
+do list_kth_smallest(read v: List<i64>, auto k: i64) -> i64 {
+    let mut cp: List<i64> = list_i64_clone(v);
+    list_insertion_sort(cp);
+    return cp[k];
+}
+
+// ===================== 6. Set Operations =====================
+do list_set_union(read a: List<i64>, read b: List<i64>) -> List<i64> {
+    let mut out: List<i64> = list_unique(a);
+    let nb: i64 = b.len() as i64;
+    let mut i: i64 = 0;
+    while (i < nb) {
+        if (list_contains(out, b[i]) == false) {
+            out.push(b[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+do list_set_intersect(read a: List<i64>, read b: List<i64>) -> List<i64> {
+    let mut out: List<i64> = List::new();
+    let na: i64 = a.len() as i64;
+    let mut i: i64 = 0;
+    while (i < na) {
+        if (list_contains(b, a[i]) and list_contains(out, a[i]) == false) {
+            out.push(a[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+do list_set_diff(read a: List<i64>, read b: List<i64>) -> List<i64> {
+    let mut out: List<i64> = List::new();
+    let na: i64 = a.len() as i64;
+    let mut i: i64 = 0;
+    while (i < na) {
+        if (list_contains(b, a[i]) == false and list_contains(out, a[i]) == false) {
+            out.push(a[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+do list_is_subset(read a: List<i64>, read b: List<i64>) -> bool {
+    let na: i64 = a.len() as i64;
+    let mut i: i64 = 0;
+    while (i < na) {
+        if (list_contains(b, a[i]) == false) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+// ===================== 7. Stack & Queue Helpers =====================
+do stack_push(edit s: List<i64>, auto val: i64) { s.push(val); }
+do stack_peek(read s: List<i64>) -> i64 { return list_last(s); }
+do stack_pop(own s: List<i64>) -> List<i64> { return list_remove_last(s); }
+do queue_push(edit q: List<i64>, auto val: i64) { q.push(val); }
+do queue_front(read q: List<i64>) -> i64 { return list_first(q); }
+do queue_pop(own q: List<i64>) -> List<i64> { return list_remove_first(q); }
+
+// ===================== 8. Vector / Dot Operations =====================
+do list_dot_i64(read a: List<i64>, read b: List<i64>) -> i64 {
+    let na: i64 = a.len() as i64;
+    let nb: i64 = b.len() as i64;
+    let n: i64 = na;
+    let mut lim: i64 = nb;
+    if (n < lim) { lim = n; }
+    let mut s: i64 = 0;
+    let mut i: i64 = 0;
+    while (i < lim) {
+        s = s + a[i] * b[i];
+        i = i + 1;
+    }
+    return s;
+}
+
+do list_dist_sq_i64(read a: List<i64>, read b: List<i64>) -> i64 {
+    let na: i64 = a.len() as i64;
+    let nb: i64 = b.len() as i64;
+    let mut lim: i64 = na;
+    if (nb < lim) { lim = nb; }
+    let mut s: i64 = 0;
+    let mut i: i64 = 0;
+    while (i < lim) {
+        let d: i64 = b[i] - a[i];
+        s = s + d * d;
+        i = i + 1;
+    }
+    return s;
+}
+
+do list_add_vec(read a: List<i64>, read b: List<i64>) -> List<i64> {
+    let mut out: List<i64> = List::new();
+    let na: i64 = a.len() as i64;
+    let nb: i64 = b.len() as i64;
+    let mut lim: i64 = na;
+    if (nb < lim) { lim = nb; }
+    let mut i: i64 = 0;
+    while (i < lim) { out.push(a[i] + b[i]); i = i + 1; }
+    return out;
+}
+
+do list_sub_vec(read a: List<i64>, read b: List<i64>) -> List<i64> {
+    let mut out: List<i64> = List::new();
+    let na: i64 = a.len() as i64;
+    let nb: i64 = b.len() as i64;
+    let mut lim: i64 = na;
+    if (nb < lim) { lim = nb; }
+    let mut i: i64 = 0;
+    while (i < lim) { out.push(a[i] - b[i]); i = i + 1; }
+    return out;
+}
+
+// ===================== 9. List<i32> Mirror Suite =====================
+do list32_sum(read v: List<i32>) -> i32 {
+    let mut s: i32 = 0;
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) { s = s + v[i]; i = i + 1; }
+    return s;
+}
+do list32_min(read v: List<i32>) -> i32 {
+    let mut m: i32 = v[0];
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 1;
+    while (i < n) { if (v[i] < m) { m = v[i]; } i = i + 1; }
+    return m;
+}
+do list32_max(read v: List<i32>) -> i32 {
+    let mut m: i32 = v[0];
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 1;
+    while (i < n) { if (v[i] > m) { m = v[i]; } i = i + 1; }
+    return m;
+}
+do list32_contains(read v: List<i32>, auto target: i32) -> bool {
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) { if (v[i] == target) { return true; } i = i + 1; }
+    return false;
+}
+do list32_fill(edit v: List<i32>, auto n: i32, auto val: i32) {
+    let mut i: i32 = 0;
+    while (i < n) { v.push(val); i = i + 1; }
+}
+do list32_reverse(edit v: List<i32>) {
+    let mut l: i64 = 0;
+    let mut r: i64 = (v.len() as i64) - 1;
+    while (l < r) {
+        let t: i32 = v[l];
+        v[l] = v[r];
+        v[r] = t;
+        l = l + 1;
+        r = r - 1;
+    }
+}
+do list32_sort(edit v: List<i32>) {
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 1;
+    while (i < n) {
+        let key: i32 = v[i];
+        let mut j: i64 = i - 1;
+        while (j >= 0 and v[j] > key) {
+            v[j + 1] = v[j];
+            j = j - 1;
+        }
+        v[j + 1] = key;
+        i = i + 1;
+    }
+}
+do list32_clear(own v: List<i32>) -> List<i32> {
+    let empty: List<i32> = List::new();
+    return empty;
+}
+do list32_remove_at(own v: List<i32>, auto idx: i64) -> List<i32> {
+    let mut out: List<i32> = List::new();
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) {
+        if (i != idx) { out.push(v[i]); }
+        i = i + 1;
+    }
+    return out;
+}
+
+// ===================== 10. List<f64> Mirror Suite =====================
+do listf_sum(read v: List<f64>) -> f64 {
+    let mut s: f64 = 0.0;
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) { s = s + v[i]; i = i + 1; }
+    return s;
+}
+do listf_mean(read v: List<f64>) -> f64 {
+    let n: i64 = v.len() as i64;
+    if (n == 0) { return 0.0; }
+    return listf_sum(v) / (n as f64);
+}
+do listf_min(read v: List<f64>) -> f64 {
+    let mut m: f64 = v[0];
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 1;
+    while (i < n) { if (v[i] < m) { m = v[i]; } i = i + 1; }
+    return m;
+}
+do listf_max(read v: List<f64>) -> f64 {
+    let mut m: f64 = v[0];
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 1;
+    while (i < n) { if (v[i] > m) { m = v[i]; } i = i + 1; }
+    return m;
+}
+do listf_scale(edit v: List<f64>, auto s: f64) {
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) { v[i] = v[i] * s; i = i + 1; }
+}
+do listf_add_all(edit v: List<f64>, auto d: f64) {
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 0;
+    while (i < n) { v[i] = v[i] + d; i = i + 1; }
+}
+do listf_reverse(edit v: List<f64>) {
+    let mut l: i64 = 0;
+    let mut r: i64 = (v.len() as i64) - 1;
+    while (l < r) {
+        let t: f64 = v[l];
+        v[l] = v[r];
+        v[r] = t;
+        l = l + 1;
+        r = r - 1;
+    }
+}
+do listf_sort(edit v: List<f64>) {
+    let n: i64 = v.len() as i64;
+    let mut i: i64 = 1;
+    while (i < n) {
+        let key: f64 = v[i];
+        let mut j: i64 = i - 1;
+        while (j >= 0 and v[j] > key) {
+            v[j + 1] = v[j];
+            j = j - 1;
+        }
+        v[j + 1] = key;
+        i = i + 1;
+    }
+}
+do listf_dot(read a: List<f64>, read b: List<f64>) -> f64 {
+    let na: i64 = a.len() as i64;
+    let nb: i64 = b.len() as i64;
+    let mut lim: i64 = na;
+    if (nb < lim) { lim = nb; }
+    let mut s: f64 = 0.0;
+    let mut i: i64 = 0;
+    while (i < lim) { s = s + a[i] * b[i]; i = i + 1; }
+    return s;
+}
+do listf_norm_sq(read v: List<f64>) -> f64 { return listf_dot(v, v); }
+do listf_clear(own v: List<f64>) -> List<f64> {
+    let empty: List<f64> = List::new();
+    return empty;
+}
