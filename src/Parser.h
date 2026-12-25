@@ -569,6 +569,8 @@ public:
     std::string name;
     std::vector<std::string> genericParams;
     std::vector<std::string> variants;
+    std::vector<bool> variantHasPayload;
+    std::vector<TypeSpec> variantPayloadTypes;
 
     EnumDeclASTNode(
         std::string name,
@@ -623,6 +625,7 @@ public:
 class PathPatternASTNode : public PatternASTNode {
 public:
     std::vector<std::string> path;
+    std::string bindingName;
 
     explicit PathPatternASTNode(std::vector<std::string> path)
         : path(std::move(path)) {}

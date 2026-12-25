@@ -1865,6 +1865,24 @@ void SemanticAnalyzer::visit(FunctionCallASTNode& node) {
                 return;
             }
 
+            if (sc->path.size() == 2) {
+                auto _eit = enums.find(sc->path[0]);
+                if (_eit != enums.end() && _eit->second.hasPayload && _eit->second.values.count(sc->path[1])) {
+                    auto _pit = _eit->second.payloadTypes.find(sc->path[1]);
+                    if (_pit != _eit->second.payloadTypes.end() && node.arguments.size() == 1) {
+                        evalExpr(node.arguments[0].get(), &_pit->second);
+                    }
+                    TypeInfo _et;
+                    _et.kind = TypeInfo::Kind::Enum;
+                    _et.name = _eit->second.name;
+                    _et.bitWidth = 32;
+                    _et.isSigned = false;
+                    lastExprType = _et;
+                    lastExprIsLValue = false;
+                    lastExprIsMutable = false;
+                    return;
+                }
+            }
             const auto cands = buildPathCandidates(sc->path);
             for (const auto& c : cands) {
                 if (functions.count(c) != 0) {
@@ -2685,6 +2703,10 @@ void SemanticAnalyzer::visit(EnumDeclASTNode& node) {
     info.variants = node.variants;
     for (size_t i = 0; i < node.variants.size(); ++i) {
         info.values[node.variants[i]] = static_cast<int64_t>(i);
+        if (i < node.variantHasPayload.size() && node.variantHasPayload[i] && i < node.variantPayloadTypes.size()) {
+            info.hasPayload = true;
+            info.payloadTypes[node.variants[i]] = resolveTypeSpec(node.variantPayloadTypes[i], "", node.span);
+        }
     }
     enums[fullName] = std::move(info);
     if (fullName != node.name && enumAliases.count(node.name) == 0) {
@@ -2721,6 +2743,22 @@ void SemanticAnalyzer::visit(IdentifierPatternASTNode& node) {
 }
 
 void SemanticAnalyzer::visit(PathPatternASTNode& node) {
+    if (currentMatchType.isEnum() && !node.bindingName.empty() && node.bindingName != "_" && node.path.size() >= 2) {
+        auto _eit = enums.find(currentMatchType.name);
+        if (_eit != enums.end()) {
+            const std::string& _vn = node.path.back();
+            auto _pit = _eit->second.payloadTypes.find(_vn);
+            if (_pit != _eit->second.payloadTypes.end()) {
+                SymbolInfo _bs;
+                _bs.name = node.bindingName;
+                _bs.mangledName = node.bindingName;
+                _bs.type = _pit->second;
+                _bs.isMutable = false;
+                _bs.isConst = true;
+                declareSymbol(node.bindingName, _bs, node.span, "");
+            }
+        }
+    }
     if (!currentMatchType.isEnum()) {
         if (currentMatchType.isError()) return;
         for (const auto& c : buildPathCandidates(node.path)) {

@@ -1922,8 +1922,16 @@ llvm::Type* CodeGen::resolveLLVMType(const TypeInfo& info) {
         case TypeInfo::Kind::Pointer:
         case TypeInfo::Kind::Function:
             return getPtrType();
-               case TypeInfo::Kind::Enum:
+               case TypeInfo::Kind::Enum: {
+            auto _et = enumTaggedTypes.find(info.name);
+            if (_et != enumTaggedTypes.end()) return _et->second;
+            auto _al = enumValueAliases.find(info.name);
+            if (_al != enumValueAliases.end()) {
+                auto _ea = enumTaggedTypes.find(_al->second);
+                if (_ea != enumTaggedTypes.end()) return _ea->second;
+            }
             return getInt32Type();
+        }
         case TypeInfo::Kind::List:
             return llvm::StructType::get(context, {getPtrType(), getInt64Type(), getInt64Type()});
 
@@ -3235,6 +3243,35 @@ void CodeGen::registerEnumDecl(const EnumDeclASTNode& node) {
     nominal.bitWidth = 32;
     enumTypeIds[fullName] = assignTypeId(nominal);
 
+    bool _hasPayload = false;
+    for (bool hp : node.variantHasPayload) {
+        if (hp) { _hasPayload = true; break; }
+    }
+    if (_hasPayload) {
+        uint64_t _maxBytes = 8;
+        std::unordered_map<std::string, TypeInfo> _pMap;
+        for (std::size_t i = 0; i < node.variants.size(); ++i) {
+            if (i < node.variantHasPayload.size() && node.variantHasPayload[i] &&
+                i < node.variantPayloadTypes.size()) {
+                TypeInfo _pt = resolveTypeSpec(node.variantPayloadTypes[i], "", node.span);
+                _pMap[node.variants[i]] = _pt;
+                llvm::Type* _pLL = resolveLLVMType(_pt);
+                if (_pLL && module) {
+                    uint64_t _sz = module->getDataLayout().getTypeAllocSize(_pLL);
+                    if (_sz > _maxBytes) _maxBytes = _sz;
+                }
+            }
+        }
+        llvm::StructType* _st = llvm::StructType::create(
+            context,
+            {getInt64Type(), llvm::ArrayType::get(getInt8Type(), _maxBytes)},
+            "enum." + fullName
+        );
+        enumTaggedTypes[fullName] = _st;
+        enumPayloadTypes[fullName] = std::move(_pMap);
+        enumPayloadMaxBytes[fullName] = _maxBytes;
+    }
+
     if (fullName != node.name && enumValueAliases.count(node.name) == 0) {
         enumValueAliases[node.name] = fullName;
     }
@@ -3696,7 +3733,17 @@ bool CodeGen::resolvePathValue(
                     if (enumTypeIds.count(canonicalEnum)) et.id = enumTypeIds.at(canonicalEnum);
                     else et.id = assignTypeId(et);
                     outTy = et;
-                    outVal = llvm::ConstantInt::get(getInt32Type(), static_cast<uint64_t>(vIt->second), true);
+                    auto _ttIt = enumTaggedTypes.find(canonicalEnum);
+                    if (_ttIt != enumTaggedTypes.end()) {
+                        llvm::StructType* _st = _ttIt->second;
+                        llvm::Value* _tmp = createEntryAlloca(currentFunction, _st, "enum.unit.init");
+                        builder->CreateStore(llvm::ConstantAggregateZero::get(_st), _tmp);
+                        llvm::Value* _tp = builder->CreateStructGEP(_st, _tmp, 0, "enum.tag.ptr");
+                        builder->CreateStore(llvm::ConstantInt::get(getInt64Type(), static_cast<uint64_t>(vIt->second), true), _tp);
+                        outVal = builder->CreateLoad(_st, _tmp, "enum.unit.val");
+                    } else {
+                        outVal = llvm::ConstantInt::get(getInt32Type(), static_cast<uint64_t>(vIt->second), true);
+                    }
                     outIsPtr = false;
                     outIsLVal = false;
                     outIsMut = false;
@@ -5142,6 +5189,43 @@ void CodeGen::visit(FunctionCallASTNode& node) {
                 lastValueIsLValue = false;
                 lastValueIsMutable = false;
                 return;
+            }
+            if (sc->path.size() == 2) {
+                std::string _en = applyModulePrefix(sc->path[0]);
+                if (enumTaggedTypes.count(_en) == 0 && enumValueAliases.count(sc->path[0])) {
+                    _en = enumValueAliases.at(sc->path[0]);
+                } else if (enumTaggedTypes.count(_en) == 0 && enumTaggedTypes.count(sc->path[0])) {
+                    _en = sc->path[0];
+                }
+                auto _ttIt = enumTaggedTypes.find(_en);
+                if (_ttIt != enumTaggedTypes.end() && enumValues.count(_en) && enumValues[_en].count(sc->path[1])) {
+                    llvm::StructType* _st = _ttIt->second;
+                    llvm::Value* _tmp = createEntryAlloca(currentFunction, _st, "enum.init");
+                    builder->CreateStore(llvm::ConstantAggregateZero::get(_st), _tmp);
+                    int64_t _tag = enumValues[_en][sc->path[1]];
+                    llvm::Value* _tp = builder->CreateStructGEP(_st, _tmp, 0, "enum.tag.ptr");
+                    builder->CreateStore(llvm::ConstantInt::get(getInt64Type(), static_cast<uint64_t>(_tag), true), _tp);
+                    auto _ptMap = enumPayloadTypes.find(_en);
+                    if (_ptMap != enumPayloadTypes.end() && _ptMap->second.count(sc->path[1]) && !node.arguments.empty()) {
+                        TypeInfo _pTy = _ptMap->second.at(sc->path[1]);
+                        TypeInfo _aTy;
+                        llvm::Value* _aVal = generateExpression(node.arguments[0].get(), &_aTy);
+                        _aVal = requireValue(_aVal, _aTy, node.arguments[0] ? node.arguments[0]->span : node.span);
+                        _aVal = castValueToType(_aVal, _aTy, _pTy, node.span);
+                        llvm::Value* _pp = builder->CreateStructGEP(_st, _tmp, 1, "enum.pay.ptr");
+                        builder->CreateStore(_aVal, _pp);
+                    }
+                    TypeInfo _retEnum;
+                    _retEnum.kind = TypeInfo::Kind::Enum;
+                    _retEnum.name = _en;
+                    if (enumTypeIds.count(_en)) _retEnum.id = enumTypeIds.at(_en);
+                    lastTypeInfo = _retEnum;
+                    lastValue = builder->CreateLoad(_st, _tmp, "enum.val");
+                    lastValueIsPointer = false;
+                    lastValueIsLValue = false;
+                    lastValueIsMutable = false;
+                    return;
+                }
             }
 
             const auto cands = getPathCandidates(sc->path);
@@ -6741,6 +6825,52 @@ void CodeGen::visit(IdentifierPatternASTNode& node) {
 
 void CodeGen::visit(PathPatternASTNode& node) {
     if (!requireInsertBlock(node.span, "visit(PathPatternASTNode)")) return;
+    if (currentMatchType.kind == TypeInfo::Kind::Enum && currentMatchValue && node.path.size() >= 2) {
+        std::string _en = currentMatchType.name;
+        if (enumTaggedTypes.count(_en) == 0 && enumValueAliases.count(_en)) {
+            _en = enumValueAliases.at(_en);
+        }
+        auto _ttIt = enumTaggedTypes.find(_en);
+        if (_ttIt != enumTaggedTypes.end()) {
+            const std::string& _vname = node.path.back();
+            auto _eIt = enumValues.find(_en);
+            if (_eIt != enumValues.end() && _eIt->second.count(_vname)) {
+                llvm::StructType* _st = _ttIt->second;
+                llvm::Value* _scrPtr = createEntryAlloca(currentFunction, _st, "enum.scr");
+                builder->CreateStore(currentMatchValue, _scrPtr);
+                llvm::Value* _tagPtr = builder->CreateStructGEP(_st, _scrPtr, 0, "enum.scr.tag.ptr");
+                llvm::Value* _scrTag = builder->CreateLoad(getInt64Type(), _tagPtr, "enum.scr.tag");
+                llvm::Value* _expTag = llvm::ConstantInt::get(getInt64Type(), static_cast<uint64_t>(_eIt->second.at(_vname)), true);
+                llvm::Value* _cmp = builder->CreateICmpEQ(_scrTag, _expTag, "pat.enum.eq");
+                if (!node.bindingName.empty()) {
+                    auto _ptMap = enumPayloadTypes.find(_en);
+                    if (_ptMap != enumPayloadTypes.end() && _ptMap->second.count(_vname)) {
+                        TypeInfo _pTy = _ptMap->second.at(_vname);
+                        llvm::Type* _pLL = resolveLLVMType(_pTy);
+                        llvm::Value* _payPtr = builder->CreateStructGEP(_st, _scrPtr, 1, "enum.scr.pay.ptr");
+                        llvm::Value* _payVal = builder->CreateLoad(_pLL, _payPtr, node.bindingName + ".load");
+                        llvm::Value* _bindPtr = createEntryAlloca(currentFunction, _pLL, node.bindingName + ".pat");
+                        builder->CreateStore(_payVal, _bindPtr);
+                        VarBinding vb;
+                        vb.pointer = _bindPtr;
+                        vb.llvmType = _pLL;
+                        vb.typeInfo = _pTy;
+                        vb.isMutable = false;
+                        vb.isConst = true;
+                        vb.isString = _pTy.isStringType();
+                        vb.isStackLocal = true;
+                        vb.declLine = node.span.isValid() ? node.span.start.line : 1u;
+                        vb.declColumn = node.span.isValid() ? node.span.start.column : 1u;
+                        vb.declLength = node.bindingName.empty() ? 1u : static_cast<uint32_t>(CodeGenDiag::utf8CodepointCount(node.bindingName));
+                        declareVariable(node.bindingName, vb);
+                    }
+                }
+                lastTypeInfo = makeBuiltinTypeInfo("bool");
+                lastValue = _cmp;
+                return;
+            }
+        }
+    }
     TypeInfo pTy;
     llvm::Value* pVal = nullptr;
     bool isPtr = false;

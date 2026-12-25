@@ -237,6 +237,8 @@ public:
         std::string name;
         std::vector<std::string> variants;
         std::unordered_map<std::string, int64_t> values;
+        bool hasPayload = false;
+        std::unordered_map<std::string, TypeInfo> payloadTypes;
     };
 
     SemanticAnalyzer();

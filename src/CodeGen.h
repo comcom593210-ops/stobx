@@ -419,6 +419,9 @@ private:
     std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> enumValues;
     std::unordered_map<std::string, std::string> enumValueAliases;
     std::unordered_map<std::string, TypeId> enumTypeIds;
+    std::unordered_map<std::string, llvm::StructType*> enumTaggedTypes;
+    std::unordered_map<std::string, std::unordered_map<std::string, TypeInfo>> enumPayloadTypes;
+    std::unordered_map<std::string, uint64_t> enumPayloadMaxBytes;
     std::unordered_map<std::string, FunctionMeta> functionTable;
     std::unordered_map<std::string, stobx::TypeSpec> typeAliases;
         std::unordered_map<std::string, stobx::FunctionASTNode*> genericFunctions;

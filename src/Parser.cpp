@@ -1327,6 +1327,14 @@ std::unique_ptr<PatternASTNode> Parser::parsePattern() {
                 }
             }
             auto pat = std::make_unique<PathPatternASTNode>(std::move(path));
+            if (match(TokenType::LPAREN)) {
+                if (peek().type == TokenType::IDENTIFIER) {
+                    pat->bindingName = std::string(lexeme(advance()));
+                    lastTok = previousToken();
+                }
+                consume(TokenType::RPAREN, "expected ')' after enum pattern binding");
+                lastTok = previousToken();
+            }
             pat->span = Span::merge(tokenSpan(identTok), tokenSpan(lastTok));
             return pat;
         }
@@ -2226,10 +2234,21 @@ std::unique_ptr<ASTNode> Parser::parseEnumDecl() {
     }
     auto genParams = parseGenericParams();
     std::vector<std::string> variants;
+    std::vector<bool> variantHasPayload;
+    std::vector<TypeSpec> variantPayloadTypes;
     if (match(TokenType::LBRACE)) {
         while (peek().type != TokenType::END_OF_FILE && peek().type != TokenType::RBRACE) {
             if (peek().type == TokenType::IDENTIFIER) {
                 variants.push_back(std::string(lexeme(advance())));
+                if (match(TokenType::LPAREN)) {
+                    TypeSpec payTy = parseTypeSpec();
+                    consume(TokenType::RPAREN, "expected ')' after enum variant payload type");
+                    variantHasPayload.push_back(true);
+                    variantPayloadTypes.push_back(std::move(payTy));
+                } else {
+                    variantHasPayload.push_back(false);
+                    variantPayloadTypes.emplace_back();
+                }
                 if (!match(TokenType::COMMA)) {
                     break;
                 }
@@ -2241,6 +2260,8 @@ std::unique_ptr<ASTNode> Parser::parseEnumDecl() {
     }
     match(TokenType::SEMICOLON);
     auto node = std::make_unique<EnumDeclASTNode>(std::move(name), std::move(genParams), std::move(variants));
+    node->variantHasPayload = std::move(variantHasPayload);
+    node->variantPayloadTypes = std::move(variantPayloadTypes);
     node->span = Span::merge(tokenSpan(kwTok), tokenSpan(previousToken()));
     return node;
 }
